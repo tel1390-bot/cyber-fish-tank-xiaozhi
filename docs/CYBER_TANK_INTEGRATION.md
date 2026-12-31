@@ -86,9 +86,9 @@
 | 天气响应缓冲 | PSRAM | 6 KB |
 | 状态 JSON 缓冲 | PSRAM | 2.3 KB |
 | 刷屏条带缓冲（8 行） | 内部 DMA | 3.84 KB |
-| 任务栈 `cyber_tank` / `cyber_wx` / httpd | 内部 | 6 / 10 / 8 KB（mdns 组件自建任务） |
+| 任务栈 `cyber_tank` / `cyber_wx` / httpd | PSRAM / PSRAM / 内部 | 6 / 10 / 8 KB（mdns 组件自建任务 3 KB） |
 
-- 应用：3,007,952 B（0x2de5d0），`ota_0` 分区 0x3f0000（4.1 MB），余量 27%。
+- 应用：3,008,272 B（0x2de710），`ota_0` 分区 0x3f0000（4.1 MB），余量 27%。
 - 静态 DIRAM / 运行时内部堆余量需上板看串口 `SystemInfo::PrintHeapStats()` 与 `CyberTank: TankController started | internal_free=...` 日志确认；若内部堆紧张，可先减 `cyber_wx` / httpd 栈或 mDNS 栈，或把天气请求改为更长间隔。
 
 ## 8. 上板排查清单
@@ -193,3 +193,22 @@
 2. 路由器开启 **AP 隔离 / 访客网络 / 组播过滤（IGMP snooping 误拦）** 时，局域网 mDNS 无法互通，请关闭或改用 IP。
 3. 手机连接的是 5GHz SSID 而设备连的是 2.4GHz 另一个隔离网段时无法互通；确保同一网段。
 4. 用设备 IP 打开网页后，“设备信息”卡片会显示当前 IP，可加入浏览器书签。
+
+## 13. 修复记录（v5）：唤醒小智后很快退出
+
+**现象**：说“小智小智”后小智界面出现，但一会就退回鱼缸。
+
+**可能原因与对应修复**：
+1. **内部 RAM 紧张导致语音通道（WebSocket/TLS）打开失败**：唤醒后小智需要建立 WSS 连接并启动 Opus/AFE 音频处理，内部 RAM 不足时会在连接/hello 阶段失败并回到 `Idle`，界面随即切回鱼缸。本次腾出约 20–60 KB 内部 RAM：
+   - `cyber_tank`（6 KB）与 `cyber_wx`（10 KB）任务栈改用 `xTaskCreatePinnedToCoreWithCaps(..., MALLOC_CAP_SPIRAM)` 放到 PSRAM（失败自动回退内部 RAM）；
+   - `MdnsResponder` 不再创建独立轮询任务，联网后在 `TankController` 任务里直接初始化官方 mDNS；
+   - 板级 `config.json` 增加 `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`（WiFi/LWIP 缓冲优先 PSRAM），并收紧 mDNS 配置（`MAX_SERVICES=2`、`TASK_STACK_SIZE=3072`）。
+2. **对话结束回鱼缸太快**：`kIdleDebounceMs` 由 1000 ms 改为 3000 ms，小智回到待机后多停留 3 秒再切回鱼缸，避免刚结束/刚出错就被切走。
+3. **需区分“会话正常结束”与“设备重启/崩溃”**：新增日志（串口 115200）：
+   - 启动时：`CyberTank: TankController started | reset=<复位原因> | internal_free=<内部堆> | psram_free=<PSRAM> KB`
+   - 状态变化时：`CyberTank: XiaoZhi state=<状态码> | int_free=<内部堆> B | psram_free=<PSRAM> KB`
+   - 状态码：3=Idle、4=Connecting、5=Listening、6=Speaking、8=Upgrading、9=Activating。
+   - 若唤醒后 `reset=` 变成 `SW_CPU_RESET`/`BROWNOUT` 等，说明是重启而非状态回退（检查供电/音量/崩溃日志）；若只是 `state=3` 且 `int_free` 很低，则仍是内存问题，可进一步停用网页服务或降低亮度/音量。
+   - 网页“系统”消息栏会保留最近错误（如 `Failed to connect to websocket server` / `SERVER_TIMEOUT`），可对照判断。
+
+**验证**：`tools\build.ps1` 编译通过（`0x2de710`），整包 `release/cyber_fish_tank_xiaozhi_merged.bin` 已更新。若仍复现，请提供串口日志中上述几行（特别是 `reset=` 与 `XiaoZhi state=` 的堆余量），便于进一步定位。

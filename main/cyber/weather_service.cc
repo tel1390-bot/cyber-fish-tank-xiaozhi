@@ -722,8 +722,12 @@ void WeatherService::Init() {
     resp_buf_ = static_cast<char*>(heap_caps_malloc(kRespCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!resp_buf_) resp_buf_ = static_cast<char*>(malloc(kRespCap));
     LoadLocationFromNvs();
-    xTaskCreatePinnedToCore(TaskEntry, "cyber_wx", 10240, this, 2,
-                            reinterpret_cast<TaskHandle_t*>(&task_), 1);
+    if (xTaskCreatePinnedToCoreWithCaps(TaskEntry, "cyber_wx", 10240, this, 2,
+                                        reinterpret_cast<TaskHandle_t*>(&task_), 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(TaskEntry, "cyber_wx", 10240, this, 2,
+                                reinterpret_cast<TaskHandle_t*>(&task_), 1);
+    }
     ESP_LOGI(kTag, "Weather service started (resp_buf=%s)", resp_buf_ ? "OK" : "OOM");
 }
 

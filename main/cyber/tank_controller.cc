@@ -14,6 +14,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_netif_sntp.h>
 #include <esp_random.h>
 #include <esp_timer.h>
@@ -30,7 +31,7 @@ namespace {
 
 constexpr int kFrameW = 240;
 constexpr int kFrameH = 240;
-constexpr int64_t kIdleDebounceMs = 1000;  // 进入待机后延迟 1s 再显示鱼缸
+constexpr int64_t kIdleDebounceMs = 3000;  // 进入待机后延迟 3s 再显示鱼缸（避免对话刚结束就切走）
 constexpr int64_t kFishFrameMs = 50;       // 鱼缸 20 FPS（SPI 同步刷屏 + 渲染预算）
 constexpr int64_t kPreviewIntervalMs = 150;
 
@@ -79,9 +80,15 @@ void TankController::Init(TankDisplay* display) {
     }
     memset(frame_, 0, static_cast<size_t>(kFrameW) * kFrameH * sizeof(uint16_t));
     tank::Start(esp_random() & 0xFFFFu);
-    xTaskCreatePinnedToCore(TaskEntry, "cyber_tank", 6144, this, 3,
-                            reinterpret_cast<TaskHandle_t*>(&task_), 1);
-    ESP_LOGI(TAG, "TankController started | internal_free=%u B | psram_free=%u KB",
+    // 渲染任务栈放到 PSRAM，给语音/TLS 留出内部 RAM（栈只在渲染时使用，PSRAM 访问足够）
+    if (xTaskCreatePinnedToCoreWithCaps(TaskEntry, "cyber_tank", 6144, this, 3,
+                                        reinterpret_cast<TaskHandle_t*>(&task_), 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(TaskEntry, "cyber_tank", 6144, this, 3,
+                                reinterpret_cast<TaskHandle_t*>(&task_), 1);
+    }
+    ESP_LOGI(TAG, "TankController started | reset=%s | internal_free=%u B | psram_free=%u KB",
+             Board::ResetReasonName(esp_reset_reason()),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 }
@@ -285,6 +292,12 @@ void TankController::TaskLoop() {
         }
 
         const DeviceState state = app.GetDeviceState();
+        if (static_cast<int>(state) != last_logged_state_) {
+            last_logged_state_ = static_cast<int>(state);
+            ESP_LOGI(TAG, "XiaoZhi state=%d | int_free=%u B | psram_free=%u KB", last_logged_state_,
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+        }
         if (state != kDeviceStateIdle) {
             suppress_tank_.store(false);
         }

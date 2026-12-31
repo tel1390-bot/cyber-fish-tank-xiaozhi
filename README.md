@@ -116,7 +116,7 @@ python -m esptool --chip esp32s3 -p COMx -b 460800 write-flash 0x0 ^
 | `0x20000` | `release\cyber_tank_app.bin`（= `build\xiaozhi.bin`） | 应用（ota_0，4.1 MB 分区，余量 28%） |
 | `0x800000` | `release\assets.bin`（= `build\generated_assets.bin`） | 资源分区（字体/表情/提示音/唤醒模型，8 MB 分区） |
 
-> 整包 `release\cyber_fish_tank_xiaozhi_merged.bin` = 9,961,472 B（0x0..0x980000）；应用 `cyber_tank_app.bin` = 3,007,952 B（0x2de5d0，27% 余量）。
+> 整包 `release\cyber_fish_tank_xiaozhi_merged.bin` = 9,961,472 B（0x0..0x980000）；应用 `cyber_tank_app.bin` = 3,008,272 B（0x2de710，27% 余量）。
 
 ## 7. 目录结构（本工程新增/改动部分）
 
@@ -162,7 +162,7 @@ cyber-fish-tank-xiaozhi/
 
 | 项目 | 结果 |
 | --- | --- |
-| `tools/build.ps1`（ESP-IDF v6.1 + xiaozhi-esp32 v2.8.1，`bread-compact-wifi-lcd` 240×240） | 通过，`xiaozhi.bin` = 0x2de5d0（3,007,952 B），ota_0 分区余量 28% |
+| `tools/build.ps1`（ESP-IDF v6.1 + xiaozhi-esp32 v2.8.1，`bread-compact-wifi-lcd` 240×240） | 通过，`xiaozhi.bin` = 0x2de710（3,008,272 B），ota_0 分区余量 28% |
 | 唤醒词资产 `build/generated_assets.bin` | 内含 `xiaozhi_wake` small 模型 + 默认关键词 `小智小智 [345,387,345,387]`、`你好小智 [216,115,345,387]`（token 由 `xz_wake_parse_pronunciation` 验证） |
 | `release\cyber_fish_tank_xiaozhi_merged.bin` | 9,961,472 B（0x980000）；按 `partitions/v2/16m.csv` 合并（0x0 bootloader、0x8000 分区表、0xd000 ota_data、0x20000 app、0x800000 assets） |
 | 统一控制页 JS/DOM | `node --check` 通过；37 个 DOM id 被 JS 引用的 id 全部存在，无缺失 |
@@ -170,4 +170,5 @@ cyber-fish-tank-xiaozhi/
 | 实机（点屏/唤醒/对话/配网/网页） | **未验证**，上板后请按 `docs/CYBER_TANK_INTEGRATION.md` 第 5 节逐项排查 |
 | v2 修复：配网扫描 / IP 定位 | 扫描改为定时器重试 + `/scan` 主动触发 + CN 全信道 + JSON 转义；定位改为 ip-api/ipwho.is/ipinfo 多源回退（HTTP 优先）+ 省会坐标兜底 + Open-Meteo HTTPS→HTTP |
 | v3 改进：鱼缸时间 / 城市级天气 / 深色小智 | 鱼缸左上角高对比时间；自动定位到城市（中文展示 + 英文城市标签）并支持网页手动设城市（Open-Meteo 地理编码）；小智界面持久化为 `display/theme=dark` |
-| v4 修复：`cybertank.local` 无法解析 | 废弃自写单播应答器，改用官方 `espressif/mdns` 组件发布 `cybertank.local` + `_http._tcp:80`；编译通过（`0x2de5d0`） |
+| v4 修复：`cybertank.local` 无法解析 | 废弃自写单播应答器，改用官方 `espressif/mdns` 组件发布 `cybertank.local` + `_http._tcp:80` |
+| v5 修复：唤醒小智后很快退出 | 语音/网页任务栈移入 PSRAM、去掉 mDNS 轮询任务、WiFi/LWIP 缓冲优先 PSRAM（内部 RAM 扩充）；待机回鱼缸延时 1s→3s；新增复位原因/状态/堆日志；编译通过（`0x2de710`） |

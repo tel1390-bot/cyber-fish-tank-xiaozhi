@@ -7,7 +7,10 @@
             "sdkconfig_append": [
                 "CONFIG_LCD_ST7789_240X240=y",
                 "CONFIG_LWIP_SNTP_MAX_SERVERS=3",
-                "CONFIG_ESP_TASK_WDT_TIMEOUT_S=15"
+                "CONFIG_ESP_TASK_WDT_TIMEOUT_S=15",
+                "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",
+                "CONFIG_MDNS_MAX_SERVICES=2",
+                "CONFIG_MDNS_TASK_STACK_SIZE=3072"
             ]
         }
     ]

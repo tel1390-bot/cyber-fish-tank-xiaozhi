@@ -74,6 +74,7 @@ private:
     int64_t fish_clock_sec_ = -1;
     int fish_hour_ = -1;
     int fish_min_ = 0;
+    int last_logged_state_ = -1;
     bool weather_started_ = false;
     bool sntp_started_ = false;
     bool mdns_started_ = false;

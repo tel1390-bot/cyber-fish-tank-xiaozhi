@@ -2,8 +2,6 @@
 
 #include <esp_err.h>
 #include <esp_log.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <mdns.h>
 #include <wifi_manager.h>
 
@@ -21,27 +19,13 @@ MdnsResponder& MdnsResponder::GetInstance() {
 
 void MdnsResponder::Start() {
     if (started_) return;
-    started_ = true;
-    xTaskCreatePinnedToCore(TaskEntry, "cyber_mdns", 4096, this, 2, nullptr, 1);
-}
-
-void MdnsResponder::TaskEntry(void* arg) {
-    static_cast<MdnsResponder*>(arg)->TaskLoop();
-}
-
-void MdnsResponder::TaskLoop() {
     auto& wm = WifiManager::GetInstance();
-
-    // 等 STA 拿到 IP 后再初始化 mDNS（避免在配网 AP 模式下发布无效地址）
-    for (;;) {
-        if (wm.IsConnected() && !wm.IsConfigMode()) break;
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
+    if (!wm.IsConnected() || wm.IsConfigMode()) return;  // 联网后再初始化
+    started_ = true;
 
     esp_err_t err = mdns_init();
     if (err != ESP_OK) {
         ESP_LOGW(kTag, "mdns_init failed: %s", esp_err_to_name(err));
-        vTaskDelete(nullptr);
         return;
     }
     err = mdns_hostname_set(kHostLabel);
@@ -56,7 +40,6 @@ void MdnsResponder::TaskLoop() {
     }
     ESP_LOGI(kTag, "mDNS ready: http://%s.local -> %s (HTTP :80)", kHostLabel,
              wm.GetIpAddress().c_str());
-    vTaskDelete(nullptr);
 }
 
 }  // namespace cyber
