@@ -38,6 +38,10 @@ public:
                                 uint16_t color);
     static int TextWidth(const char* text, int scale);
 
+    // 音乐/电台媒体屏：标题(ASCII)、副标题、状态(playing/stopped/...)、相位(动画)
+    static void DrawMedia(uint16_t* fb, const char* title, const char* subtitle,
+                          const char* state, bool active, float phase);
+
     // 覆盖式提示屏（配网/联网/等待对时）
     static void DrawWaitingTime(uint16_t* fb);
     static void DrawSetupInfo(uint16_t* fb, const char* ap_ssid);

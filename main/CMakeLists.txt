@@ -1252,6 +1252,9 @@ if(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD)
         "cyber/tank_display.cc"
         "cyber/tank_controller.cc"
         "cyber/web_server.cc"
+        "cyber/media_catalog.cc"
+        "cyber/media_player.cc"
+        "cyber/voice_tools.cc"
     )
     list(APPEND INCLUDE_DIRS "cyber" "cyber/tide")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA
@@ -1261,6 +1264,7 @@ if(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD)
         esp_netif
         nvs_flash
         mdns
+        espressif__esp_audio_codec
     )
 endif()
 idf_component_register(SRCS ${SOURCES}

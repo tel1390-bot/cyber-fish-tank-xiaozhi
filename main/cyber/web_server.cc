@@ -3,6 +3,8 @@
 #include "cyber/tank_display.h"
 #include "cyber/web_pages.h"
 #include "cyber/weather_service.h"
+#include "cyber/media_catalog.h"
+#include "cyber/media_player.h"
 
 #include "application.h"
 #include "audio/audio_codec.h"
@@ -22,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace cyber {
 
@@ -134,7 +137,7 @@ int ReadBody(httpd_req_t* req, char* buf, size_t cap) {
 }
 
 bool GetQueryParam(httpd_req_t* req, const char* key, char* out, size_t cap) {
-    char query[384] = {0};
+    char query[1024] = {0};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) return false;
     return httpd_query_key_value(query, key, out, cap) == ESP_OK;
 }
@@ -178,14 +181,14 @@ bool WebServer::Start() {
     if (preview_tx_) memset(preview_tx_, 0, kPreviewBytes);
     if (!status_buf_) {
         status_buf_ = static_cast<char*>(
-            heap_caps_malloc(2304, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (!status_buf_) status_buf_ = static_cast<char*>(malloc(2304));
+            heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!status_buf_) status_buf_ = static_cast<char*>(malloc(4096));
     }
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 24;
     cfg.max_open_sockets = 6;
     cfg.lru_purge_enable = true;
     cfg.core_id = 1;
@@ -231,6 +234,11 @@ bool WebServer::Start() {
     uri.method = HTTP_GET;
     uri.uri = "/api/frame";
     uri.handler = FrameHandler;
+    httpd_register_uri_handler(server, &uri);
+
+    uri.method = HTTP_GET;
+    uri.uri = "/api/media";
+    uri.handler = MediaHandler;
     httpd_register_uri_handler(server, &uri);
 
     uri.method = HTTP_POST;
@@ -331,7 +339,7 @@ esp_err_t WebServer::StatusHandler(httpd_req_t* req) {
     WebServer& self = WebServer::GetInstance();
     char* buf = self.status_buf_;
     if (!buf) return SendJson(req, "500 Internal Server Error", "{\"error\":\"no buffer\"}");
-    JsonBuf jb{buf, 2304};
+    JsonBuf jb{buf, 4096};
     jb.appendf("{\"tank\":{\"mode\":%d,\"modeName\":\"%s\",\"shown\":%s},",
                static_cast<int>(tc.Mode()), TankController::ModeNameOf(tc.Mode()),
                tc.IsTankShown() ? "true" : "false");
@@ -370,7 +378,16 @@ esp_err_t WebServer::StatusHandler(httpd_req_t* req) {
                wx.weather_valid ? "true" : "false", wx.temp, wx.humidity, wx.tmax, wx.tmin, wx.code,
                WeatherService::WeatherLabel(wx.code), weather_age);
 
-    jb.appendf("\"heap\":%u,\"psram\":%u,\"uptime\":%u}",
+    const MediaStatus md = MediaPlayer::GetInstance().Status();
+    jb.appendf("\"media\":{\"kind\":%d,\"kindName\":\"%s\",\"state\":%d,\"stateName\":\"%s\","
+               "\"active\":%s,\"index\":%d,\"title\":\"",
+               static_cast<int>(md.kind), MediaPlayer::KindName(md.kind), static_cast<int>(md.state),
+               MediaPlayer::StateName(md.state), MediaPlayer::GetInstance().IsActive() ? "true" : "false",
+               md.index);
+    jb.appendEscaped(md.title);
+    jb.appendf("\",\"subtitle\":\"");
+    jb.appendEscaped(md.subtitle);
+    jb.appendf("\"},\"heap\":%u,\"psram\":%u,\"uptime\":%u}",
                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
                static_cast<unsigned>(uptime_s));
@@ -390,7 +407,7 @@ esp_err_t WebServer::ModeHandler(httpd_req_t* req) {
         return SendJson(req, "400 Bad Request", "{\"error\":\"missing m\"}");
     }
     const int m = atoi(val);
-    if (m != 0 && m != 1) {
+    if (m < 0 || m > 2) {
         return SendJson(req, "400 Bad Request", "{\"error\":\"bad mode\"}");
     }
     const auto mode = static_cast<TankMode>(m);
@@ -402,6 +419,113 @@ esp_err_t WebServer::ModeHandler(httpd_req_t* req) {
     char buf[96];
     snprintf(buf, sizeof(buf), "{\"mode\":\"%s\",\"modeId\":%d}", TankController::ModeNameOf(mode), m);
     return SendJson(req, "200 OK", buf);
+}
+
+namespace {
+bool DecodeUrlParam(const char* in, char* out, size_t cap) {
+    if (!in || cap == 0) return false;
+    size_t o = 0;
+    for (size_t i = 0; in[i]; ++i) {
+        char c = in[i];
+        if (c == '+') {
+            c = ' ';
+        } else if (c == '%' && in[i + 1] && in[i + 2]) {
+            const int hi = HexVal(in[i + 1]);
+            const int lo = HexVal(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                c = static_cast<char>((hi << 4) | lo);
+                i += 2;
+            }
+        }
+        if (o + 1 >= cap) return false;
+        out[o++] = c;
+    }
+    out[o] = 0;
+    return true;
+}
+
+void AppendCatalogJson(std::string& out, const MediaCatalog& cat) {
+    for (int i = 0; i < cat.count; ++i) {
+        if (i) out += ",";
+        out += "{\"name\":\"";
+        out += cat.items[i].name;
+        out += "\",\"ascii\":\"";
+        out += cat.items[i].ascii;
+        out += "\",\"desc\":\"";
+        out += cat.items[i].desc;
+        out += "\"}";
+    }
+}
+}  // namespace
+
+esp_err_t WebServer::MediaHandler(httpd_req_t* req) {
+    char action[16] = {0};
+    if (!GetQueryParam(req, "action", action, sizeof(action))) {
+        return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"missing action\"}");
+    }
+    auto& player = MediaPlayer::GetInstance();
+    auto& tc = TankController::GetInstance();
+
+    if (strcmp(action, "list") == 0) {
+        std::string out = "{\"ok\":true,\"radio\":[";
+        AppendCatalogJson(out, RadioCatalog());
+        out += "],\"music\":[";
+        AppendCatalogJson(out, MusicCatalog());
+        out += "]}";
+        return SendJson(req, "200 OK", out.c_str());
+    }
+    if (strcmp(action, "stop") == 0) {
+        player.Stop();
+        return SendJson(req, "200 OK", "{\"ok\":true,\"stopped\":true}");
+    }
+    if (strcmp(action, "play") == 0) {
+        char kind[16] = {0};
+        char idx_s[12] = {0};
+        GetQueryParam(req, "kind", kind, sizeof(kind));
+        if (!GetQueryParam(req, "index", idx_s, sizeof(idx_s))) {
+            return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"missing index\"}");
+        }
+        const int idx = atoi(idx_s);
+        bool ok = false;
+        if (strcmp(kind, "radio") == 0) {
+            ok = player.PlayRadio(idx);
+        } else if (strcmp(kind, "music") == 0) {
+            ok = player.PlayMusic(idx);
+        } else {
+            return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad kind\"}");
+        }
+        if (!ok) {
+            return SendJson(req, "500 Internal Server Error",
+                            "{\"ok\":false,\"error\":\"failed to start playback\"}");
+        }
+        tc.RequestMode(TankMode::kMedia);
+        return SendJson(req, "200 OK", "{\"ok\":true}");
+    }
+    if (strcmp(action, "play_url") == 0) {
+        char raw_url[700] = {0};
+        char raw_title[200] = {0};
+        char kind[16] = {0};
+        if (!GetQueryParam(req, "url", raw_url, sizeof(raw_url))) {
+            return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"missing url\"}");
+        }
+        char url[300] = {0};
+        if (!DecodeUrlParam(raw_url, url, sizeof(url))) {
+            return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"url too long\"}");
+        }
+        char title[64] = {0};
+        if (GetQueryParam(req, "title", raw_title, sizeof(raw_title))) {
+            DecodeUrlParam(raw_title, title, sizeof(title));
+        }
+        GetQueryParam(req, "kind", kind, sizeof(kind));
+        const MediaKind k = (strcmp(kind, "radio") == 0) ? MediaKind::kRadio : MediaKind::kMusic;
+        if (!player.PlayUrl(k, url, title[0] ? title : nullptr)) {
+            return SendJson(req, "400 Bad Request",
+                            "{\"ok\":false,\"error\":\"invalid url (need http/https)\"}");
+        }
+        tc.RequestMode(TankMode::kMedia);
+        return SendJson(req, "200 OK", "{\"ok\":true}");
+    }
+    return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"unknown action\"}");
 }
 
 esp_err_t WebServer::LocationHandler(httpd_req_t* req) {

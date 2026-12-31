@@ -28,6 +28,7 @@ private:
     static esp_err_t FeedHandler(httpd_req_t* req);
     static esp_err_t ModeHandler(httpd_req_t* req);
     static esp_err_t LocationHandler(httpd_req_t* req);
+    static esp_err_t MediaHandler(httpd_req_t* req);
     static esp_err_t FrameHandler(httpd_req_t* req);
     static esp_err_t XiaozhiToggleHandler(httpd_req_t* req);
     static esp_err_t XiaozhiVolumeHandler(httpd_req_t* req);

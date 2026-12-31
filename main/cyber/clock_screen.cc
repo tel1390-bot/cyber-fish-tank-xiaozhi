@@ -304,6 +304,76 @@ bool ClockScreen::DrawClock(uint16_t* fb, const ClockWeather& weather, const str
     return precip;
 }
 
+void ClockScreen::DrawMedia(uint16_t* fb, const char* title, const char* subtitle,
+                            const char* state, bool active, float phase) {
+    Fill(fb, kBlack);
+    constexpr uint16_t kNeonPink = 0xF81F;
+    constexpr uint16_t kNeonCyan = 0x07FF;
+    constexpr uint16_t kDim = 0x7BEF;
+
+    // 顶部霓虹条 + 标识
+    FillRect(fb, 0, 0, kW, 3, kNeonPink);
+    FillRect(fb, 0, 3, kW, 2, kNeonCyan);
+    DrawText(fb, 10, 12, "CYBER TANK // MEDIA", 1, kNeonCyan);
+    if (active) {
+        DrawText(fb, 184, 12, "ON AIR", 1, kNeonPink);
+    }
+
+    // 中央标题：按长度自动选字号，保证 240px 内居中可读
+    char tbuf[24];
+    snprintf(tbuf, sizeof(tbuf), "%.18s", (title && title[0]) ? title : "ONLINE AUDIO");
+    const int n = static_cast<int>(strlen(tbuf));
+    int tscale = 4;
+    if (n > 10) tscale = 3;
+    if (n > 13) tscale = 2;
+    DrawTextCentered(fb, 120, 54, tbuf, tscale, kWhite);
+
+    if (subtitle && subtitle[0]) {
+        DrawTextCentered(fb, 120, 104, subtitle, 1, kDim);
+    }
+
+    // 状态胶囊
+    const bool playing = active && state && strcmp(state, "playing") == 0;
+    const bool error = state && strcmp(state, "error") == 0;
+    const bool busy = state && (strcmp(state, "connecting") == 0 || strcmp(state, "buffering") == 0);
+    const char* line = "STOPPED";
+    uint16_t state_color = kDim;
+    if (playing) {
+        line = "PLAYING";
+        state_color = 0x07E0;  // neon green
+    } else if (busy) {
+        line = "BUFFERING...";
+        state_color = kYellow;
+    } else if (error) {
+        line = "PLAY ERROR";
+        state_color = 0xF800;
+    }
+    DrawTextCentered(fb, 120, 126, line, 2, state_color);
+
+    // 霓虹频谱条（播放时跳动，停止时低平）
+    constexpr int kBars = 14;
+    const int total_w = 200;
+    const int bar_w = 8;
+    const int gap = (total_w - kBars * bar_w) / (kBars - 1);
+    const int base_y = 190;
+    for (int i = 0; i < kBars; ++i) {
+        int h = 4;
+        if (playing) {
+            const float w = sinf(phase * (0.45f + 0.07f * i) + i * 0.9f);
+            const float w2 = sinf(phase * 0.23f + i * 1.7f);
+            h = 6 + static_cast<int>((fabsf(w) * 0.7f + fabsf(w2) * 0.3f) * 46.0f);
+        } else if (busy) {
+            h = 6 + static_cast<int>(fabsf(sinf(phase * 0.6f + i * 0.5f)) * 10.0f);
+        }
+        const int x = 20 + i * (bar_w + gap);
+        const uint16_t c = (i % 3 == 0) ? kNeonPink : ((i % 3 == 1) ? kNeonCyan : 0x07E0);
+        FillRect(fb, x, base_y - h, bar_w, h, c);
+    }
+
+    DrawTextCentered(fb, 120, 218, "WEB: CYBERTANK.LOCAL", 1, kDim);
+    return;
+}
+
 void ClockScreen::DrawMessage(uint16_t* fb, const char* line1, const char* line2) {
     Fill(fb, kBlack);
     DrawTextCentered(fb, 120, 98, line1, 2, kCyan);

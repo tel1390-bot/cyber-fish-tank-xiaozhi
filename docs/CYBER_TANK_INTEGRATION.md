@@ -86,9 +86,9 @@
 | 天气响应缓冲 | PSRAM | 6 KB |
 | 状态 JSON 缓冲 | PSRAM | 2.3 KB |
 | 刷屏条带缓冲（8 行） | 内部 DMA | 3.84 KB |
-| 任务栈 `cyber_tank` / `cyber_wx` / httpd | PSRAM / PSRAM / 内部 | 6 / 10 / 8 KB（mdns 组件自建任务 3 KB） |
+| 任务栈 `cyber_tank` / `cyber_wx` / `cyber_media` / httpd | PSRAM / PSRAM / PSRAM / 内部 | 6 / 10 / 14 / 8 KB（mdns 组件自建任务 3 KB） |
 
-- 应用：3,008,272 B（0x2de710），`ota_0` 分区 0x3f0000（4.1 MB），余量 27%。
+- 应用：3,061,856 B（0x2eb860），`ota_0` 分区 0x3f0000（4.1 MB），余量 26%。
 - 静态 DIRAM / 运行时内部堆余量需上板看串口 `SystemInfo::PrintHeapStats()` 与 `CyberTank: TankController started | internal_free=...` 日志确认；若内部堆紧张，可先减 `cyber_wx` / httpd 栈或 mDNS 栈，或把天气请求改为更长间隔。
 
 ## 8. 上板排查清单
@@ -212,3 +212,48 @@
    - 网页“系统”消息栏会保留最近错误（如 `Failed to connect to websocket server` / `SERVER_TIMEOUT`），可对照判断。
 
 **验证**：`tools\build.ps1` 编译通过（`0x2de710`），整包 `release/cyber_fish_tank_xiaozhi_merged.bin` 已更新。若仍复现，请提供串口日志中上述几行（特别是 `reset=` 与 `XiaoZhi state=` 的堆余量），便于进一步定位。
+
+## 14. Passport 风格功能（v6）
+
+参考 https://github.com/manchunx7-bit/passport-os 的功能划分（时钟 · 天气 · 语音 · 音乐 · 电台 · 霓虹黑主题 · 小智语音工具 · Windows/macOS 伴侣），在保留赛博鱼缸与 240×240 硬件约束下实现到本工程：
+
+### 14.1 音乐 · 电台（`media_catalog.*` + `media_player.*`）
+
+- **预设目录**：电台 8 个（中国之声/经济之声/凤凰资讯为 HLS m3u8+TS；第一财经/上海新闻/广东新闻/陕西新闻/羊城交通为轻听 64k MP3）；音乐 8 个（怀旧音乐/清晨音乐/两广之声/广东音乐之声/北京音乐广播/上海动感101/上海经典947/江苏经典流行音乐，轻听 64k MP3）。播放地址来自 passport-os 验证过的公开直播源。
+- **播放器**：独立任务 `cyber_media`（PSRAM 栈 14 KB，优先级 4）。`esp_http_client` 流式读取（含重定向、HTTPS 证书包、`icy-metaint` 元数据剥离、UA 伪装），`esp_audio_simple_dec` 解码（MP3/AAC(ADTS)/FLAC/M4A/OGG/WAV/TS），单/双声道混为单声道并线性重采样到 24 kHz，再通过 `Board::GetAudioCodec()->OutputData()` 写入小智既有 I2S/MAX98357A 输出（不新增 I2S 占用；音量沿用系统音量设置）。
+- **HLS**：主列表自动跳转子列表，按顺序拉取分片并保持 TS 解码器跨分片复用；直播列表刷新时用 `last_seg` 避免重复播放，点播 `#EXT-X-ENDLIST` 播完停止。
+- **互斥与生命周期**：同一时间只播放一路；唤醒小智/进入配网/离开待机时 `TankController` 自动 `Stop()` 并让出音频通道；停止等待上限 3.5 s，HTTP 超时 1.2 s 保证及时退出。
+- **媒体屏**：第三个屏幕模式 `TankMode::kMedia`（霓虹黑：标题大字、RADIO/MUSIC 副标题、状态色、14 条跳动频谱、`WEB: CYBERTANK.LOCAL`），BOOT 单击按 鱼缸→时间天气→音乐电台 循环，网页/伴侣/语音工具也可切换。
+- **接口**：`GET /api/media?action=list` 返回目录 JSON；`play&kind=radio|music&index=N`；`stop`；`play_url&kind=...&url=<URL编码>&title=...`（http/https 直链或含 m3u8 的地址）；`/api/status` 增加 `media{kind,state,active,index,title,subtitle}`。
+
+### 14.2 8 项小智语音工具（`voice_tools.cc`，MCP）
+
+| # | 工具名 | 说明 |
+| --- | --- | --- |
+| 1 | `self.get_time_weather` | 当前日期/星期/时间 + 城市、天气、温度、湿度、高低温（中文口语化） |
+| 2 | `self.set_weather_city` | 设置天气城市（中文或拼音/英文），调用 Open-Meteo 地理编码并刷新 |
+| 3 | `self.switch_view` | 切换屏幕：fish / clock / media（也接受 鱼缸/时间天气/音乐电台） |
+| 4 | `self.feed_fish` | 播放投喂动画（必要时先切回鱼缸）并返回投喂颗粒数 |
+| 5 | `self.play_radio` | 按名称或序号播放电台（如“中国之声”“1”），留空返回电台列表 |
+| 6 | `self.play_music` | 按名称/序号播放音乐台，或 `url` 参数播放自定义音频直链/m3u8 |
+| 7 | `self.stop_media` | 停止音乐/电台播放 |
+| 8 | `self.set_device` | 调节音量（0-100）和/或屏幕亮度（0-100） |
+
+工具在 `TankController::Init()`（协议初始化之前）通过 `McpServer::AddTool` 注册，开机会随 `tools/list` 上报给小智服务端。投喂逻辑改为仅要求当前模式为鱼缸，不再要求鱼缸正在显示，因此对话中（小智界面）也能投喂。
+
+### 14.3 霓虹黑主题
+
+- 小智 LVGL `dark` 主题配色改为霓虹黑：背景 `#05070D`、文字 `#E8FBFF`、对话底 `#0B1320`、用户气泡 `#0E4B5A`、小智气泡 `#141D2E`、系统文字 `#8FF4FF`、描边 `#00E5FF`、低电 `#FF2D6F`；板级仍固定 `display/theme=dark`。
+- 原时间天气屏与鱼缸保持黑底青色霓虹风格；媒体屏加入粉/青/绿霓虹频谱与 ON AIR 标识，整体统一为霓虹黑。
+
+### 14.4 Windows / macOS 伴侣（`companion/`）
+
+- `companion/cyber_tank_companion.py`：纯 Python 标准库（tkinter + urllib + zlib），无第三方依赖。后台线程每 2 s 拉 `/api/status`、每 0.5 s 拉 `/api/frame`（120×120 RGB565→RGB→内存 PNG→Tk 显示），主线程负责界面；提供设备地址切换（默认 `cybertank.local`，可填 IP，记忆到 `~/.cyber_tank_companion.json`）、小智开始/停止对话、屏幕三模式切换、投喂、天气城市设置/自动定位、电台/音乐列表（从 `/api/media?action=list` 同步）+ 自定义链接播放 + 停止、音量/亮度滑条。
+- 启动：Windows `start_windows.bat`；macOS `start_macos.command`（`chmod +x`）。打包脚本：`build_windows.ps1`（PyInstaller onefile）、`build_macos.sh`（.app）。
+- 说明：未在 macOS 真机上验证（本机为 Windows）；代码只用跨平台 API，界面使用微软雅黑/系统回退字体。
+
+### 14.5 已知限制
+
+1. **音乐不是 QQ 音乐/网易云账号点歌**：passport-os 的 QQ/网易云直连需要扫码登录与专用加密 API（数千行且强依赖其 UI/内存），本次以公开音乐台 + 自定义音频直链实现“音乐”能力，覆盖 8 个轻听音乐台与任意可公开访问的 MP3/AAC/FLAC/m3u8。后续如需账号点歌，可在此基础上接入。
+2. **未实物验证**：媒体出声、HLS 连续播放、媒体屏与唤醒互斥、伴侣实际连接需要在板子上确认；编译、链接与主机侧渲染已通过。
+3. **内存**：媒体任务栈与缓冲在 PSRAM；HTTPS 自定义流仍使用内部 RAM 做 TLS 握手，建议网络较紧时优先使用 HTTP 直播源。

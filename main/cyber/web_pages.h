@@ -63,6 +63,13 @@ h1 span{color:var(--pink);text-shadow:0 0 20px rgba(255,106,213,.4)}
 .cityrow input{flex:1;min-width:0;margin:0}
 .cityrow button{flex:none;border:1px solid rgba(125,255,178,.3);border-radius:14px;padding:0 16px;background:rgba(125,255,178,.07);color:#dcffe9;font:inherit;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
 .cityrow button:active{transform:scale(.985)}
+.seg3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.mnow{border:1px solid rgba(103,232,255,.18);border-radius:16px;padding:12px 14px;background:rgba(103,232,255,.04);margin-bottom:10px}
+.mnow b{display:block;font-size:16px;color:#eaffff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mnow small{color:var(--muted);font-size:12px}
+.mlist{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+.mbtn{width:100%;border:1px solid rgba(105,213,255,.18);border-radius:14px;padding:11px 8px;background:rgba(103,232,255,.04);color:#d9f8ff;font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-align:center;transition:.2s;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mbtn.on{border-color:rgba(255,106,213,.6);background:rgba(255,106,213,.12);color:#ffe1fb;box-shadow:0 0 16px rgba(255,106,213,.12)}
 .danger{width:100%;border:1px solid rgba(255,90,90,.35);border-radius:16px;padding:13px 16px;background:rgba(255,70,70,.06);color:#ffd6d6;font:inherit;font-size:14px;font-weight:600;cursor:pointer;transition:.2s}
 .danger:hover{border-color:rgba(255,110,110,.6)}
 .danger:active{transform:scale(.985)}
@@ -115,13 +122,14 @@ input[type=text],input[type=url]{width:100%;border:1px solid rgba(105,213,255,.2
   </div>
 
   <div class="card">
-    <div class="tk"><span>鱼缸 / 时间天气</span><b id="tankState">--</b></div>
-    <div class="seg">
+    <div class="tk"><span>屏幕显示</span><b id="tankState">--</b></div>
+    <div class="seg seg3">
       <button id="m0" class="segbtn" onclick="setMode(0)">热带鱼缸</button>
       <button id="m1" class="segbtn" onclick="setMode(1)">时间天气</button>
+      <button id="m2" class="segbtn" onclick="setMode(2)">音乐电台</button>
     </div>
     <button class="action" id="feedBtn" onclick="feed()">投喂鱼食</button>
-    <p class="hint">待机时显示鱼缸或时间天气；说“小智小智”唤醒后自动切到小智。</p>
+    <p class="hint">待机时显示鱼缸 / 时间天气 / 音乐电台；说“小智小智”唤醒后自动切到小智（霓虹黑主题）。</p>
   </div>
 
   <div class="card" id="weatherCard">
@@ -139,6 +147,22 @@ input[type=text],input[type=url]{width:100%;border:1px solid rgba(105,213,255,.2
     </div>
     <button class="provincebtn" onclick="setProvince()">按 IP 自动定位到城市</button>
     <p class="hint">NTP / 服务器时间自动对时；默认按公网 IP 定位到城市，也可手动输入城市名（中文或拼音/英文）。时钟屏显示城市大写拼音/英文名。</p>
+  </div>
+
+  <div class="card" id="mediaCard">
+    <div class="tk"><span>音乐 · 电台</span><b id="mediaState">已停止</b></div>
+    <div class="mnow"><b id="mediaTitle">--</b><small id="mediaSub">唤醒小智时会自动停止播放</small></div>
+    <div class="seg">
+      <button id="mk0" class="segbtn on" onclick="setMediaKind(0)">电台</button>
+      <button id="mk1" class="segbtn" onclick="setMediaKind(1)">音乐</button>
+    </div>
+    <div class="mlist" id="mediaList"></div>
+    <div class="cityrow">
+      <input id="mediaUrl" type="text" maxlength="200" placeholder="自定义音频直链 MP3 / AAC / FLAC / m3u8">
+      <button id="mediaUrlBtn" onclick="playMediaUrl()">播放</button>
+    </div>
+    <button class="provincebtn" onclick="stopMedia()">停止播放</button>
+    <p class="hint">在线电台/音乐通过 Wi-Fi 播放（央广/凤凰 HLS、轻听 64k MP3）；播放时屏幕自动切到媒体屏，唤醒小智时自动停止。</p>
   </div>
 
   <div class="card">
@@ -180,6 +204,7 @@ input[type=text],input[type=url]{width:100%;border:1px solid rgba(105,213,255,.2
 const $=id=>document.getElementById(id);
 let toastTimer,previewBusy=false,previewImageData=null,previewActive=true;
 let pageModeId=0,pageState=-1,volumeDragging=false,briDragging=false,otaLoaded=false,otaDirty=false;
+let mediaKind=0,mediaCatalog={radio:[],music:[]},mediaCatalogLoaded=false,mediaCur={kind:-1,index:-1};
 
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>e.classList.remove('show'),2400)}
 function wtext(code){
@@ -220,6 +245,39 @@ async function setCity(){
   if(!q){toast('请输入城市名，如 镇江 / Zhenjiang');return}
   toast('正在查找城市…');
   try{const r=await fetch('/api/location?mode=manual&city='+encodeURIComponent(q),{cache:'no-store'});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('城市已设为：'+j.name+'，正在更新天气');$('cityInp').value='';refresh()}catch(e){toast('未找到该城市，或网络失败');refresh()}
+}
+async function loadMediaList(){
+  try{
+    const r=await fetch('/api/media?action=list',{cache:'no-store'});const j=await r.json();if(!r.ok||!j.ok)throw 0;
+    mediaCatalog={radio:j.radio||[],music:j.music||[]};mediaCatalogLoaded=true;renderMediaList();
+  }catch(e){}
+}
+function renderMediaList(){
+  const list=mediaCatalog[mediaKind===0?'radio':'music']||[];
+  const box=$('mediaList');box.innerHTML='';
+  list.forEach((it,i)=>{
+    const b=document.createElement('button');b.className='mbtn';b.textContent=it.name;b.title=it.desc||it.name;
+    b.dataset.kind=String(mediaKind);b.dataset.idx=String(i);
+    b.onclick=()=>playMedia(mediaKind,i);
+    if(mediaCur.kind===mediaKind&&mediaCur.index===i)b.classList.add('on');
+    box.appendChild(b);
+  });
+}
+function setMediaKind(k){
+  mediaKind=k;$('mk0').classList.toggle('on',k===0);$('mk1').classList.toggle('on',k===1);renderMediaList();
+}
+async function playMedia(kind,i){
+  const name=kind===0?'radio':'music';
+  try{const r=await fetch('/api/media?action=play&kind='+name+'&index='+i,{cache:'no-store'});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('正在播放：'+((mediaCatalog[name]||[])[i]||{}).name);refresh()}catch(e){toast('播放启动失败，请检查网络');refresh()}
+}
+async function playMediaUrl(){
+  const u=$('mediaUrl').value.trim();
+  if(!/^https?:\/\//i.test(u)){toast('请输入 http:// 或 https:// 开头的音频流地址');return}
+  const kind=mediaKind===0?'radio':'music';
+  try{const r=await fetch('/api/media?action=play_url&kind='+kind+'&url='+encodeURIComponent(u),{cache:'no-store'});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('正在播放自定义链接');refresh()}catch(e){toast('链接无效或启动失败');refresh()}
+}
+async function stopMedia(){
+  try{await fetch('/api/media?action=stop',{cache:'no-store'});toast('已停止播放');refresh()}catch(e){toast('操作失败')}
 }
 async function setVolume(v){
   try{const r=await post('/api/xiaozhi/volume',{v:v});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('音量已设为 '+j.volume);$('volLabel').textContent='音量 '+j.volume}catch(e){toast('设置音量失败')}
@@ -286,11 +344,22 @@ async function refresh(){
     $('sysText').classList.toggle('muted',!(xz.systemText||xz.notice||xz.status));
     $('userText').classList.toggle('muted',!xz.userText);
     $('assistantText').classList.toggle('muted',!xz.assistantText);
-    $('tankState').textContent=tk.shown?'屏幕显示中':(tk.mode===1?'等待回到时间天气':'等待回到鱼缸');
+    const modeNames=['热带鱼缸','时间天气','音乐电台'];
+    $('tankState').textContent=tk.shown?'屏幕显示中':('等待回到'+(modeNames[tk.mode]||'鱼缸'));
     $('m0').classList.toggle('on',tk.mode===0);
     $('m1').classList.toggle('on',tk.mode===1);
+    $('m2').classList.toggle('on',tk.mode===2);
     $('feedBtn').style.display=tk.mode===0?'block':'none';
     $('weatherCard').style.display=tk.mode===1?'block':'none';
+    const md=j.media||{};
+    mediaCur={kind:md.kind===1?0:(md.kind===2?1:-1),index:md.index};
+    const mstate=md.stateName||'stopped';
+    const playing=mstate==='playing';
+    $('mediaState').textContent=playing?'播放中':(mstate==='connecting'?'连接中…':(mstate==='buffering'?'缓冲中…':(mstate==='error'?'播放失败':'已停止')));
+    $('mediaTitle').textContent=md.title||'--';
+    $('mediaSub').textContent=(md.subtitle||'')+(md.subtitle?' · ':'')+mstate;
+    if(mediaCatalogLoaded)renderMediaList();
+    if(!mediaCatalogLoaded){loadMediaList()}
     $('volLabel').textContent='音量 '+xz.volume;
     if(!volumeDragging){$('volRange').value=xz.volume;$('volVal').textContent=xz.volume}
     if(!briDragging){$('briRange').value=xz.brightness;$('briVal').textContent=xz.brightness}

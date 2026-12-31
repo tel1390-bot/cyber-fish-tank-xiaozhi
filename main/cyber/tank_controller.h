@@ -12,6 +12,7 @@ namespace cyber {
 enum class TankMode : uint8_t {
     kFish = 0,   // 热带鱼缸
     kClock = 1,  // 时间天气
+    kMedia = 2,  // 音乐 / 电台
 };
 
 // 赛博鱼缸 + 小智显示调度：

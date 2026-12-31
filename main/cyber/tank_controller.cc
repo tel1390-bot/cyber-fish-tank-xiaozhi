@@ -1,6 +1,8 @@
 #include "cyber/tank_controller.h"
 
 #include "cyber/mdns_responder.h"
+#include "cyber/media_player.h"
+#include "cyber/voice_tools.h"
 #include "cyber/tank_scene.h"
 #include "cyber/web_server.h"
 
@@ -65,7 +67,11 @@ TankController& TankController::GetInstance() {
 }
 
 const char* TankController::ModeNameOf(TankMode mode) {
-    return mode == TankMode::kClock ? "时间天气" : "鱼缸";
+    switch (mode) {
+        case TankMode::kClock: return "时间天气";
+        case TankMode::kMedia: return "音乐电台";
+        default: return "鱼缸";
+    }
 }
 
 void TankController::Init(TankDisplay* display) {
@@ -91,6 +97,8 @@ void TankController::Init(TankDisplay* display) {
              Board::ResetReasonName(esp_reset_reason()),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    // 注册 8 项小智语音工具（MCP），需在协议初始化前完成
+    RegisterVoiceTools();
 }
 
 void TankController::TaskEntry(void* arg) {
@@ -102,7 +110,9 @@ void TankController::RequestMode(TankMode mode) {
 }
 
 void TankController::ToggleMode() {
-    RequestMode(Mode() == TankMode::kFish ? TankMode::kClock : TankMode::kFish);
+    // 鱼缸 -> 时间天气 -> 音乐电台 -> 鱼缸
+    const uint8_t next = static_cast<uint8_t>((static_cast<uint8_t>(Mode()) + 1) % 3);
+    RequestMode(static_cast<TankMode>(next));
 }
 
 void TankController::RequestFeed() {
@@ -126,6 +136,9 @@ int TankController::RequestFeedAndWait(uint32_t timeout_ms) {
 
 void TankController::OnEnterConfigMode() {
     suppress_tank_.store(true);
+    if (MediaPlayer::GetInstance().IsActive()) {
+        MediaPlayer::GetInstance().Stop();
+    }
     if (WebServer::GetInstance().Running()) {
         WebServer::GetInstance().Stop();
     }
@@ -168,7 +181,7 @@ void TankController::StartWebServicesIfNeeded() {
 
 void TankController::ProcessCommands() {
     const uint8_t pm = pending_mode_.exchange(0xFF);
-    if (pm != 0xFF && pm <= 1 && pm != mode_.load()) {
+    if (pm != 0xFF && pm <= 2 && pm != mode_.load()) {
         mode_.store(pm);
         clock_dirty_ = true;
         last_clock_draw_ms_ = 0;
@@ -179,7 +192,8 @@ void TankController::ProcessCommands() {
     const uint32_t req = feed_req_seq_.load();
     if (feed_done_seq_.load() != req) {
         int fed = 0;
-        if (tank_shown_.load() && mode_.load() == static_cast<uint8_t>(TankMode::kFish)) {
+        // 允许在小智对话中/其他页面被语音工具触发投喂（鱼缸模拟与显示解耦）
+        if (mode_.load() == static_cast<uint8_t>(TankMode::kFish)) {
             fed = tank::Feed();
             ESP_LOGI(TAG, "Feed -> %d pellets", fed);
         }
@@ -214,6 +228,23 @@ void TankController::RenderFrame(int64_t now_ms) {
         }
         if (fish_hour_ >= 0) DrawFishClockOverlay(frame_, fish_hour_, fish_min_);
         if (display_->DrawRawFrame(frame_)) {
+            PublishPreviewIfDue(now_ms);
+        }
+        return;
+    }
+
+    // 音乐 / 电台媒体屏
+    if (mode_.load() == static_cast<uint8_t>(TankMode::kMedia)) {
+        const MediaStatus ms = MediaPlayer::GetInstance().Status();
+        const bool active = MediaPlayer::GetInstance().IsActive();
+        const int64_t interval = active ? 80 : 500;
+        if (!clock_dirty_ && now_ms - last_clock_draw_ms_ < interval) return;
+        clock_screen_.DrawMedia(frame_, ms.ascii_title, ms.subtitle,
+                                MediaPlayer::StateName(ms.state), active,
+                                static_cast<float>(now_ms % 100000) * 0.004f);
+        if (display_->DrawRawFrame(frame_)) {
+            clock_dirty_ = false;
+            last_clock_draw_ms_ = now_ms;
             PublishPreviewIfDue(now_ms);
         }
         return;
@@ -323,6 +354,11 @@ void TankController::TaskLoop() {
                 tank_shown_.store(false);
                 if (display_) display_->ExitTankMode();
                 ESP_LOGI(TAG, "XiaoZhi UI on screen | state=%d", static_cast<int>(state));
+            }
+            // 唤醒小智/进入配网等非待机状态时停止音乐/电台，让出音频通道
+            if (MediaPlayer::GetInstance().IsActive()) {
+                ESP_LOGI(TAG, "Stopping media (leave idle)");
+                MediaPlayer::GetInstance().Stop();
             }
         }
 

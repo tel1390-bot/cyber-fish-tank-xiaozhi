@@ -47,17 +47,17 @@ void LcdDisplay::InitializeLcdThemes() {
     light_theme->set_large_icon_font(large_icon_font);
     light_theme->set_emoji_font(emoji_font);
 
-    // dark theme
+    // dark theme —— 赛博霓虹黑：近黑蓝底 + 霓虹青/粉描边与高对比浅色文字
     auto dark_theme = new LvglTheme("dark");
-    dark_theme->set_background_color(lv_color_hex(0x000000));
-    dark_theme->set_text_color(lv_color_hex(0xFFFFFF));
-    dark_theme->set_chat_background_color(lv_color_hex(0x1F1F1F));
-    dark_theme->set_user_bubble_color(lv_color_hex(0x00FF00));
-    dark_theme->set_assistant_bubble_color(lv_color_hex(0x222222));
-    dark_theme->set_system_bubble_color(lv_color_hex(0x000000));
-    dark_theme->set_system_text_color(lv_color_hex(0xFFFFFF));
-    dark_theme->set_border_color(lv_color_hex(0xFFFFFF));
-    dark_theme->set_low_battery_color(lv_color_hex(0xFF0000));
+    dark_theme->set_background_color(lv_color_hex(0x05070D));
+    dark_theme->set_text_color(lv_color_hex(0xE8FBFF));
+    dark_theme->set_chat_background_color(lv_color_hex(0x0B1320));
+    dark_theme->set_user_bubble_color(lv_color_hex(0x0E4B5A));
+    dark_theme->set_assistant_bubble_color(lv_color_hex(0x141D2E));
+    dark_theme->set_system_bubble_color(lv_color_hex(0x05070D));
+    dark_theme->set_system_text_color(lv_color_hex(0x8FF4FF));
+    dark_theme->set_border_color(lv_color_hex(0x00E5FF));
+    dark_theme->set_low_battery_color(lv_color_hex(0xFF2D6F));
     dark_theme->set_text_font(text_font);
     dark_theme->set_icon_font(icon_font);
     dark_theme->set_large_icon_font(large_icon_font);

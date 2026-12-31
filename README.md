@@ -20,11 +20,13 @@
 | --- | --- |
 | **热带鱼缸** | 移植自 cyber-tank-main：3 条小丑鱼、2 只水母、海葵、水草、珊瑚、气泡；支持投喂；左上角显示高对比实时时间（HH:MM） |
 | **时间天气** | 温度/湿度/今日高低温/天气图标、城市英文标签；雨雪粒子；公网 IP 定位到城市（多源回退）+ 网页可手动设置城市 + Open-Meteo 天气 + NVS 缓存 |
-| **小智语音** | 离线唤醒词 **“小智小智”**（同时保留“你好小智”，XiaozhiWake small 模型）；INMP441 拾音 + MAX98357A 播放；WebSocket/MQTT 对话、表情/字幕、MCP、OTA 均由小智框架提供 |
-| **屏幕状态机** | 小智 `Idle`（待机）且 WiFi 已连接 → 显示鱼缸/时间天气；任何非待机状态（唤醒/聆听/说话/连接/激活/配网/升级）→ 立即切回小智 LVGL 界面（深色主题） |
+| **小智语音** | 离线唤醒词 **“小智小智”**（同时保留“你好小智”，XiaozhiWake small 模型）；INMP441 拾音 + MAX98357A 播放；WebSocket/MQTT 对话、表情/字幕、OTA 均由小智框架提供；**霓虹黑主题**；**8 项小智语音工具（MCP）**：查时间天气、设城市、切界面、投喂、播放电台、播放音乐、停止媒体、调音量/亮度 |
+| **音乐 · 电台** | 在线播放 8 个电台（中国之声/经济之声/凤凰资讯 HLS、第一财经、上海/广东/陕西新闻、羊城交通）+ 8 个音乐台（轻听 64k MP3）；支持自定义 MP3/AAC/FLAC/M4A/OGG/WAV 直链与 HLS m3u8；独立霓虹媒体屏（标题/状态/跳动频谱）；解码重采样到 24 kHz 后经小智音频通道输出；唤醒小智自动停播 |
+| **桌面伴侣** | `companion/` 跨平台 Python（tkinter，纯标准库）程序，支持 Windows 与 macOS：实时画面镜像、小智对话、屏幕切换、投喂、天气城市、音乐/电台播放、自定义音频链接、音量/亮度 |
+| **屏幕状态机** | 小智 `Idle`（待机）且 WiFi 已连接 → 显示鱼缸 / 时间天气 / 音乐电台（三选一）；任何非待机状态（唤醒/聆听/说话/连接/激活/配网/升级）→ 立即切回小智 LVGL 界面（霓虹黑主题） |
 | **手机网页** | 联网后 `http://cybertank.local`（官方 espressif/mdns 组件发布）或设备 IP：统一控制台（见第 4 节） |
 | **配网** | 首次启动/连接失败/网页点“重新配网” → 小智配网 AP：**`CyberTank-Setup-XXXX`**（无密码）→ `http://192.168.4.1` → 选 2.4GHz WiFi 保存 |
-| **实体按键 BOOT** | 待机（鱼缸/天气）：单击切换 鱼缸↔时间天气；双击投喂；长按 ≥0.8s 手动开始/停止小智对话（等价于说“小智小智”）；小智界面中：单击 = 开始/停止对话（原版行为）；启动阶段单击 = 进入配网 |
+| **实体按键 BOOT** | 待机：单击循环切换 鱼缸→时间天气→音乐电台→鱼缸；双击投喂；长按 ≥0.8s 手动开始/停止小智对话（等价于说“小智小智”）；小智界面中：单击 = 开始/停止对话（原版行为）；启动阶段单击 = 进入配网 |
 | **状态灯 WS2812** | 小智原版 `SingleLed`（GPIO48）：按设备状态变色/呼吸（待机、聆听、说话、配网、升级等） |
 
 ## 2. 硬件与接线
@@ -48,7 +50,7 @@
 4. 设备重启并连接 WiFi，屏幕先显示激活/连接状态；随后调用 OTA 接口。**首次使用**：小智界面会显示**激活码**（同时记录在网页“系统”消息中），按提示到 [xiaozhi.me](https://xiaozhi.me) 绑定设备（或把网页“小智设置 → AI/OTA 服务器地址”改成你自己的小智服务端地址后重启）。
 5. 激活完成进入待机后，屏幕显示**热带鱼缸**；手机切回同一 WiFi，打开 **`http://cybertank.local`**（或屏幕/网页显示的 IP）。
 6. **说“小智小智”**（或长按 BOOT / 点网页“开始对话”）：屏幕切到小智对话界面，说话即可；对话结束回到待机后，屏幕自动回到鱼缸。
-7. 待机时单击 BOOT 可切到“时间天气”查看温度/湿度/高低温与雨雪粒子（页面同一切换）；双击 BOOT 投喂。
+7. 待机时单击 BOOT 循环切换 鱼缸 → 时间天气（温度/湿度/高温低温/雨雪粒子）→ 音乐电台；双击 BOOT 投喂。网页和桌面伴侣也可以切换屏幕、播放电台/音乐。
 
 > 只支持 2.4GHz WiFi。官方服务器免费额度/Qwen 实时模型等以 xiaozhi.me 当前规则为准；也可以自建 `xiaozhi-esp32-server` 并在网页里填写 OTA 地址。
 
@@ -59,12 +61,14 @@
 - **顶部**：在线状态胶囊 + `CYBER TANK × 小智` 标题。
 - **小智 AI 卡片**：当前设备状态（待机/连接中/聆听中/说话中/激活中/配网中…）与表情；`开始对话 / 停止对话` 按钮（调用小智 `ToggleChatState`）；系统/我/小智三行最近对话（含激活码、错误提示）。
 - **实时预览**：120×120 采样预览（约 2 帧/秒）；小智对话中屏幕由小智界面接管，预览停留在最后一帧鱼缸/天气画面。
-- **鱼缸 / 时间天气卡片**：`热带鱼缸 ↔ 时间天气` 切换、`投喂鱼食`（鱼缸模式）。
+- **屏幕显示卡片**：`热带鱼缸 / 时间天气 / 音乐电台` 三选一、`投喂鱼食`（鱼缸模式）。
 - **天气卡片**（时间天气模式显示）：温度、湿度、天气、高/低温、定位城市；输入框可手动设置城市（中文或拼音/英文）+ `按 IP 自动定位到城市`。
+- **音乐 · 电台卡片**：电台/音乐切换、预设列表一键播放、自定义音频直链或 m3u8 链接播放、停止、当前播放状态；播放时自动切到媒体屏。
+- **桌面伴侣**：`companion/cyber_tank_companion.py`（Windows 双击 `start_windows.bat`，macOS 双击 `start_macos.command`）提供画面镜像与同一套控制，详见 `companion/README.md`。
 - **小智设置卡片**：音量滑条（写入小智音频设置）、屏幕亮度滑条（写入 `display/brightness`）、**AI / OTA 服务器地址**（保存到小智 `wifi/ota_url`，重启生效，留空用默认）、`重启设备`、`重新配网`。
 - **设备信息卡片**：WiFi 名称/信号强度、IP、固件版本、空闲内存。
 
-网页 API（均为同源）：`GET /api/status`、`GET /api/frame`、`GET /api/mode?m=0|1`、`POST /api/feed`、`GET /api/location?mode=auto|manual&city=城市`、`POST /api/xiaozhi/toggle`、`POST /api/xiaozhi/volume`、`POST /api/xiaozhi/brightness`、`POST /api/xiaozhi/ota_url`、`POST /api/xiaozhi/reboot`、`POST /api/wifi/reset`。
+网页 API（均为同源）：`GET /api/status`、`GET /api/frame`、`GET /api/mode?m=0|1|2`、`POST /api/feed`、`GET /api/location?mode=auto|manual&city=城市`、`GET /api/media?action=list|play&kind=radio|music&index=N|play_url&url=...|stop`、`POST /api/xiaozhi/toggle`、`POST /api/xiaozhi/volume`、`POST /api/xiaozhi/brightness`、`POST /api/xiaozhi/ota_url`、`POST /api/xiaozhi/reboot`、`POST /api/wifi/reset`。
 
 > 配网向导（热点模式）使用小智 `esp-wifi-connect` 自带页面（`http://192.168.4.1`，已支持扫描选择/密码/退出配网/高级设置）；联网后的控制页是本工程重写的新页面。两者端口都是 80，由 `TankController` 按当前是否处于配网/联网模式自动启停，避免冲突。
 
@@ -116,7 +120,7 @@ python -m esptool --chip esp32s3 -p COMx -b 460800 write-flash 0x0 ^
 | `0x20000` | `release\cyber_tank_app.bin`（= `build\xiaozhi.bin`） | 应用（ota_0，4.1 MB 分区，余量 28%） |
 | `0x800000` | `release\assets.bin`（= `build\generated_assets.bin`） | 资源分区（字体/表情/提示音/唤醒模型，8 MB 分区） |
 
-> 整包 `release\cyber_fish_tank_xiaozhi_merged.bin` = 9,961,472 B（0x0..0x980000）；应用 `cyber_tank_app.bin` = 3,008,272 B（0x2de710，27% 余量）。
+> 整包 `release\cyber_fish_tank_xiaozhi_merged.bin` = 9,961,472 B（0x0..0x980000）；应用 `cyber_tank_app.bin` = 3,061,856 B（0x2eb860，26% 余量）。
 
 ## 7. 目录结构（本工程新增/改动部分）
 
@@ -133,8 +137,12 @@ cyber-fish-tank-xiaozhi/
 │  │  ├─ tank_display.{h,cc}          #   TankDisplay : SpiLcdDisplay（LVGL 暂停 + 原始条带刷屏 + 文本缓存）
 │  │  ├─ tank_controller.{h,cc}       #   空闲→鱼缸/唤醒→小智 调度、20FPS 渲染任务、SNTP、按键/网页命令
 │  │  ├─ web_server.{h,cc}            #   esp_http_server 统一 API（端口 80）
-│  │  ├─ web_pages.h                  #   新版统一手机控制页 HTML/CSS/JS
+│  │  ├─ web_pages.h                  #   新版统一手机控制页 HTML/CSS/JS（含音乐/电台卡片）
+│  │  ├─ media_catalog.{h,cc}         #   电台/音乐预设目录（央广/凤凰 HLS、轻听 MP3）
+│  │  ├─ media_player.{h,cc}          #   流媒体播放：MP3/AAC/FLAC/OGG/WAV/M4A + HLS(TS/TS-AAC)，重采样 24k → codec
+│  │  ├─ voice_tools.{h,cc}           #   8 项小智 MCP 语音工具
 │  │  └─ mdns_responder.{h,cc}        #   基于 espressif/mdns 组件发布 cybertank.local + _http._tcp
+├─ companion/                         # ★ Windows / macOS 桌面伴侣（Python 标准库，含启动与打包脚本）
 │  ├─ boards/bread-compact-wifi-lcd/
 │  │  ├─ config.json                  # ★ 改为 CONFIG_LCD_ST7789_240X240=y（+ SNTP 3 服务器、WDT 15s）
 │  │  ├─ wake_defaults.json           # ★ 默认唤醒词：小智小智 [345,387,345,387] + 你好小智
@@ -157,12 +165,14 @@ cyber-fish-tank-xiaozhi/
 5. **配网页面**：热点模式的向导页是小智 `esp-wifi-connect` 自带页面（AP 名已改为 `CyberTank-Setup-XXXX`）；联网后的统一控制页为本工程重写。两者不共用端口（自动互斥）。
 6. **OTA 地址**：网页修改 `ota_url` 后需重启设备生效；升级小智固件时请使用小智官方/自建服务的 OTA 通道，本工程未改动其 OTA 流程。
 7. 由于基于小智 v2.8.1，上游 `xiaozhi.me` 若调整协议/激活策略，请以官方仓库说明为准。
+8. **音乐/电台来源**：参考 passport-os 的公开直播流（央广/凤凰 HLS、轻听 64k MP3），不包含 QQ 音乐/网易云账号登录点歌；部分公开源可能因地区或时效失效，可在网页/伴侣中填入自定义 MP3/AAC/FLAC/m3u8 直链。HLS 采用"每分片 HTTP 拉流 + TS/AAC 解码"的轻量实现，切台/弱网时可能有短暂缓冲；HTTPS 自定义链接依赖已对时与证书包。
+9. **媒体播放尚未实物验证**：编译链接与媒体屏主机渲染已通过，实际出声、HLS 直播连续性、与唤醒的互斥需上板确认（唤醒小智会先停止媒体并让出音频通道）。
 
 ## 9. 验证记录
 
 | 项目 | 结果 |
 | --- | --- |
-| `tools/build.ps1`（ESP-IDF v6.1 + xiaozhi-esp32 v2.8.1，`bread-compact-wifi-lcd` 240×240） | 通过，`xiaozhi.bin` = 0x2de710（3,008,272 B），ota_0 分区余量 28% |
+| `tools/build.ps1`（ESP-IDF v6.1 + xiaozhi-esp32 v2.8.1，`bread-compact-wifi-lcd` 240×240） | 通过，`xiaozhi.bin` = 0x2eb860（3,061,856 B），ota_0 分区余量 28% |
 | 唤醒词资产 `build/generated_assets.bin` | 内含 `xiaozhi_wake` small 模型 + 默认关键词 `小智小智 [345,387,345,387]`、`你好小智 [216,115,345,387]`（token 由 `xz_wake_parse_pronunciation` 验证） |
 | `release\cyber_fish_tank_xiaozhi_merged.bin` | 9,961,472 B（0x980000）；按 `partitions/v2/16m.csv` 合并（0x0 bootloader、0x8000 分区表、0xd000 ota_data、0x20000 app、0x800000 assets） |
 | 统一控制页 JS/DOM | `node --check` 通过；37 个 DOM id 被 JS 引用的 id 全部存在，无缺失 |
@@ -171,4 +181,5 @@ cyber-fish-tank-xiaozhi/
 | v2 修复：配网扫描 / IP 定位 | 扫描改为定时器重试 + `/scan` 主动触发 + CN 全信道 + JSON 转义；定位改为 ip-api/ipwho.is/ipinfo 多源回退（HTTP 优先）+ 省会坐标兜底 + Open-Meteo HTTPS→HTTP |
 | v3 改进：鱼缸时间 / 城市级天气 / 深色小智 | 鱼缸左上角高对比时间；自动定位到城市（中文展示 + 英文城市标签）并支持网页手动设城市（Open-Meteo 地理编码）；小智界面持久化为 `display/theme=dark` |
 | v4 修复：`cybertank.local` 无法解析 | 废弃自写单播应答器，改用官方 `espressif/mdns` 组件发布 `cybertank.local` + `_http._tcp:80` |
-| v5 修复：唤醒小智后很快退出 | 语音/网页任务栈移入 PSRAM、去掉 mDNS 轮询任务、WiFi/LWIP 缓冲优先 PSRAM（内部 RAM 扩充）；待机回鱼缸延时 1s→3s；新增复位原因/状态/堆日志；编译通过（`0x2de710`） |
+| v5 修复：唤醒小智后很快退出 | 语音/网页任务栈移入 PSRAM、去掉 mDNS 轮询任务、WiFi/LWIP 缓冲优先 PSRAM（内部 RAM 扩充）；待机回鱼缸延时 1s→3s；新增复位原因/状态/堆日志 |
+| v6 新增：Passport 风格功能 | 音乐/电台流媒体播放 + 媒体屏、8 项小智 MCP 工具、霓虹黑主题、Windows/macOS 桌面伴侣；`tools/build.ps1` 通过（`0x2eb860`），网页 47 个 DOM id 校验通过，媒体屏主机渲染预览通过 |
