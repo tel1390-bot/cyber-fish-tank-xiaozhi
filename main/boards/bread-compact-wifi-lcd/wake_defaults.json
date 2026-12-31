@@ -1,0 +1,25 @@
+{
+    "language_mode": "auto",
+    "sensitivity_offset": 0,
+    "enable_fuzzy": true,
+    "keywords": [
+        {
+            "text": "小智小智",
+            "tokens": [
+                345,
+                387,
+                345,
+                387
+            ]
+        },
+        {
+            "text": "你好小智",
+            "tokens": [
+                216,
+                115,
+                345,
+                387
+            ]
+        }
+    ]
+}

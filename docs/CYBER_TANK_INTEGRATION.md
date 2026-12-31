@@ -1,0 +1,174 @@
+# Cyber Tank × 小智：集成实现说明
+
+## 1. 基线与小智集成点
+
+- 基线：`78/xiaozhi-esp32` v2.8.1（`PROJECT_VER 2.8.1`），ESP-IDF v6.1（`G:\esp61\.espressif\v6.1`）。
+- 板型：复用官方 `bread-compact-wifi-lcd`（面包板 + ST7789 + INMP441 + MAX98357A 的引脚与本底板完全一致），只改：
+  - `main/boards/bread-compact-wifi-lcd/config.json`：`CONFIG_LCD_ST7789_240X240=y`、`CONFIG_LWIP_SNTP_MAX_SERVERS=3`、`CONFIG_ESP_TASK_WDT_TIMEOUT_S=15`。
+  - `main/boards/bread-compact-wifi-lcd/wake_defaults.json`：默认唤醒词（`小智小智` + `你好小智`）。
+  - `main/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc`：显示对象改为 `cyber::TankDisplay`，按钮改为鱼缸/小智自适应逻辑，构造末尾调用 `TankController::Init(display_)`。
+  - `main/boards/common/wifi_board.cc`：配网 AP 前缀 `CyberTank-Setup`；进入配网前调用 `TankController::OnEnterConfigMode()`（停网页服务、让出屏幕）。
+  - `main/CMakeLists.txt`：在 `CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD` 下追加 `cyber/*` 源文件、`cyber`/`cyber/tide` 包含目录，以及 `esp_http_client`/`esp_http_server`/`esp_wifi`/`esp_netif`/`nvs_flash` 依赖。
+
+## 2. 显示切换（main/cyber/tank_display.*）
+
+`TankDisplay : public SpiLcdDisplay` 继续使用小智原有 LVGL 界面（表情、字幕、状态栏、通知、激活码提示），仅在“待机显示鱼缸”时接管面板：
+
+- **进入鱼缸模式** `EnterTankMode()`：
+  1. `lvgl_port_lock(0)` 等待 LVGL 任务退出本轮 `lv_timer_handler`；
+  2. `vTaskDelay(35ms)` 等待可能残留的 LVGL 异步 DMA 刷屏完成（一整屏 240×20 行条带 ≈ 25ms）；
+  3. `lv_timer_enable(false)` 暂停 LVGL 定时器（`lv_timer_handler` 直接返回，不再渲染/刷屏）；
+  4. 置 `tank_mode_ = true` 并解锁。
+- **鱼缸刷屏** `DrawRawFrame(frame_240x240)`：
+  - 持有 `panel_mtx_` + `lvgl_port_lock(0)`，避免与 LVGL 或模式切换并发；
+  - 按 `kStripLines = 8` 行切条（240×8×2 = 3840 B 内部 DMA 缓冲），把数字序 RGB565 `bswap16` 为大端后调用 `esp_lcd_panel_draw_bitmap(panel_, 0, y, 240, y+8, strip)`，等待 `dma_sem_` 完成再复用缓冲（15 条 → 30 条，整屏约 23ms + 拷贝开销）；
+  - `dma_sem_` 由 `TankDisplay` 在构造末尾通过 `esp_lcd_panel_io_register_event_callbacks()` 注册的 `IoDone` 回调给出；该回调同时调用 `lv_display_flush_ready(lv_disp_)`，等价替代了 `esp_lvgl_port` 原先的 `on_color_trans_done` 回调，因此 LVGL 界面仍可正常工作。
+- **退出鱼缸模式** `ExitTankMode()`：`lvgl_port_lock` → `tank_mode_=false` → `lv_timer_enable(true)` → `lv_obj_invalidate(lv_scr_act())` → 解锁；LVGL 任务被唤醒并重绘最新界面。
+- **文本缓存**：覆写 `SetStatus / ShowNotification×2 / SetEmotion / SetChatMessage / RemoveChatMessage / ClearChatMessages`，记录状态、表情、user/assistant/system 文本与最近一次非空 system 提示（激活码/错误），供网页展示；原方法照常调用，LVGL 控件在定时器暂停期间只改数据不刷屏。
+- **预览**：`TankController` 每 150ms 调 `WebServer::PublishPreview(frame_)` 把 240×240 每 2 像素采样为 120×120 存入互斥保护的 PSRAM 缓冲。
+
+## 3. 调度（main/cyber/tank_controller.*）
+
+独立任务 `cyber_tank`（CPU1，优先级 3，栈 6144 B，15ms 轮询 + 1 次初始 500ms 延时）：
+
+1. **WiFi 状态**（`78/esp-wifi-connect` 的 `WifiManager`）：`IsConnected() && !IsConfigMode()` 时：
+   - 首次启动 SNTP：`setenv("TZ","CST-8")` + `esp_netif_sntp` 三服务器；
+   - 首次启动 mDNS 响应器（`cybertank.local` → 当前 STA IP）；
+   - 若统一网页服务未运行且距上次尝试 >3s，则 `WebServer::Start()`（端口 80）。
+   - 非联网/配网状态：停止网页服务（把 80 端口让给小智配网页）。
+2. **网页“重新配网”**：`RequestWifiConfig()` 记录时间戳，350ms 后（让 HTTP 响应先发出）停止网页服务、退出鱼缸模式、`static_cast<WifiBoard&>(Board::GetInstance()).EnterWifiConfigMode()`。
+3. **显示模式决策**：
+   - `want_tank = sta_ok && state == kDeviceStateIdle && !suppress_tank_`；
+   - 进入需在 Idle 停留 1s（`kIdleDebounceMs`），随后首次懒启动 `WeatherService::Init()`，并 `display_->EnterTankMode()`；
+   - 任何状态离开 Idle（连接/聆听/说话/通知/升级/激活/配网等）立即 `display_->ExitTankMode()`，并清除 `suppress_tank_`；
+   - `suppress_tank_` 用于“网页重新配网”到状态真正变为 WifiConfiguring 之间约 1s 的空窗，防止鱼缸重新抢屏。
+4. **命令处理**：`pending_mode_`（鱼缸↔时间天气）与 `feed_req_seq_`（投喂，返回本次颗粒数并同步给 `RequestFeedAndWait` 的网页请求）。
+5. **渲染**：
+   - 鱼缸：20 FPS（`kFishFrameMs=50`），`tank::Step` → `tank::Compose` → `DrawRawFrame`；
+   - 时间天气：无降水 1s、雨/雪 100ms 重绘，`ClockScreen::DrawClock` → `DrawRawFrame`。
+
+## 4. 天气与定位（main/cyber/weather_service.*，相对上一版改动）
+
+- 命名空间 `cyber`；WiFi 在线判断改用 `::WifiManager::GetInstance().IsConnected()`（小智 `esp-wifi-connect` 组件）。
+- 任务 `cyber_wx`（栈 8 KB，CPU1，优先级 2），响应缓冲 6 KB 在 PSRAM。
+- `esp_http_client` + 证书包（`esp_crt_bundle_attach`）；系统时间未校准（<2025-01-01）时自动不校验证书，避免开机首次定位失败。
+- 其余逻辑（ipwho.is 省份表、Open-Meteo JSON 手写解析、NVS `tank_cfg` 缓存、60s 重试保护、15 分钟刷新、`RequestRelocateAndWait/Async`）与上一版一致，见代码注释。
+- 时钟等待提示：时间未同步时显示 `CYBER TANK / WAITING FOR / TIME SYNC / CHECK WIFI / HOTSPOT`。
+
+## 5. 统一网页服务（main/cyber/web_server.*、web_pages.h）
+
+- 仅 STA 已连接且非配网模式时运行（`TankController` 自动启停）；`esp_http_server` 栈 8 KB、CPU1、优先级 2、最多 6 个 socket。
+- 状态 JSON 用 PSRAM 中 2304 B 缓冲拼装，避免占用内部 RAM 大栈帧（工程开启 `-Werror=frame-larger-than=1536`）。
+- API：`/api/status`、`/api/frame`、`/api/mode`、`/api/feed`、`/api/location`、`/api/xiaozhi/toggle`、`/api/xiaozhi/volume`、`/api/xiaozhi/brightness`、`/api/xiaozhi/ota_url`、`/api/xiaozhi/reboot`、`/api/wifi/reset`。
+  - volume → `Board::GetAudioCodec()->SetOutputVolume(v)`（小智音频设置自动写 NVS）；
+  - brightness → `Board::GetBacklight()->SetBrightness(v, true)`（写 `display/brightness`）；
+  - ota_url → `Settings("wifi", true)` 的 `ota_url`（空则删除，使用 `CONFIG_OTA_URL`）；
+  - reboot → 400ms 后调用 `Application::Reboot()`（内部再延迟 1s 重启）；
+  - wifi/reset → `TankController::RequestWifiConfig()`。
+- 前端页面：`web_pages.h` 中的 `kIndexHtml`（移动端单页，约 19 KB HTML/CSS/JS），2 秒轮询 `/api/status`，500ms 轮询 `/api/frame`；音量/亮度滑条带拖动锁，OTA 输入框有脏标记避免轮询覆盖。
+
+## 6. 唤醒词
+
+- 引擎：`CONFIG_USE_XIAOZHI_WAKE=y` + `CONFIG_XIAOZHI_WAKE_MODEL_SMALL=y`（78/xiaozhi-wake 0.2.3，模型 510 KB，存 assets 分区）。
+- 唤醒词来自 `wake_defaults.json`，CMake 通过 `--xiaozhi_wake_defaults @wake_defaults.json` 传给 `scripts/build_default_assets.py`：
+  - `小智小智`：`[345, 387, 345, 387]`（xiao zhi xiao zhi，由 `xz_wake_parse_pronunciation` 实测验证）；
+  - `你好小智`：`[216, 115, 345, 387]`（原默认）。
+- 启动提示语使用 `CONFIG_WAKE_WORD_DISPLAY_NAME="小智小智"`（`tools/build.ps1` 传入 `--wake-word-display-name`）。
+- 生成后的 `build/generated_assets.bin` 头部 JSON 可见上述 `keywords`。
+
+## 7. 内存 / 栈预算（相对原版小智新增）
+
+| 项 | 位置 | 大小 |
+| --- | --- | --- |
+| 240×240 帧缓冲 | PSRAM | 115.2 KB |
+| 鱼缸光照缓冲 `tide::light` | PSRAM | 57.6 KB |
+| 网页预览双缓冲 | PSRAM | 57.6 KB |
+| 天气响应缓冲 | PSRAM | 6 KB |
+| 状态 JSON 缓冲 | PSRAM | 2.3 KB |
+| 刷屏条带缓冲（8 行） | 内部 DMA | 3.84 KB |
+| 任务栈 `cyber_tank` / `cyber_wx` / `cyber_mdns` / httpd | 内部 | 6 / 8 / 3 / 8 KB |
+
+- 应用：2,968,272 B（0x2d4ad0），`ota_0` 分区 0x3f0000（4.1 MB），余量 28%。
+- 静态 DIRAM / 运行时内部堆余量需上板看串口 `SystemInfo::PrintHeapStats()` 与 `CyberTank: TankController started | internal_free=...` 日志确认；若内部堆紧张，可先减 `cyber_wx` / httpd 栈或 mDNS 栈，或把天气请求改为更长间隔。
+
+## 8. 上板排查清单
+
+串口（USB Serial/JTAG 115200）预期关键日志：
+
+1. 板级：`TankDisplay ready (240x240, strip=8 lines, ...)`、`TankController started | internal_free=...`
+2. 配网/联网：`WifiBoard ...`、`Xiaozhi-`/`CyberTank-Setup-xxxx`、`Connected to WiFi: ...`
+3. 小智：`Wake word detected: ...`、`STATE: ...`（xiaozhi 原生日志）
+4. 鱼缸调度：`CyberTank: SNTP started (CST-8)`、`Tank on screen | mode=鱼缸`、`XiaoZhi UI on screen | state=5`、`Enter tank mode (LVGL timers paused)`、`Exit tank mode -> XiaoZhi UI`
+5. 网页：`CyberWeb: HTTP server started on :80`、`CyberMdns`（静默）、`Weather`/`CyberWx: IP location: ...`、`Weather: xx.xC ...`
+6. 配网切换：`CyberTank: Entering XiaoZhi WiFi config mode (requested from web)`、`WifiBoard: WiFi config mode entered`
+
+常见问题：
+
+- **唤醒后屏幕仍停在鱼缸/花屏**：确认 `TankDisplay::IoDone` 已被注册且 `lv_display_flush_ready` 正常（可加日志）；检查 `ExitTankMode` 是否被 `state!=Idle` 触发（看 `XiaoZhi UI on screen` 日志）。若 LVGL 界面只恢复一半，多为退出时最后一个条带 DMA 未完成，可在 `ExitTankMode` 前 `xSemaphoreTake(dma_sem_)` 等一拍。
+- **鱼缸显示方向/颜色不对**：改 `main/boards/bread-compact-wifi-lcd/config.h` 对应 `DISPLAY_MIRROR_*` / `DISPLAY_INVERT_COLOR`，条带刷屏与 LVGL 共用面板配置。
+- **鱼缸模式帧率低/卡顿**：把 `kFishFrameMs` 调大到 66（15 FPS），或减少 `kStripLines` 到 8 以下（条带更多、DMA 缓冲更小）；检查 `DrawRawFrame` 是否 DMA 超时（日志 `strip DMA timeout`）。
+- **网页 80 端口打不开**：看是否仍处于配网模式（此时 80 被小智配网页占用），或 `httpd_start failed` 重试日志；访问 `http://设备IP/`，mDNS 不可用时不影响 IP 访问。
+- **唤醒词不灵敏/误唤醒**：编辑 `wake_defaults.json` 的 `keywords`（可只留 `小智小智`），调 `sensitivity_offset`（负值更灵敏），重新构建（assets 会重新生成，需整包烧录）；或使用小智 `xiaozhi-assets-generator` 生成自定义 assets。
+- **无声音/麦克风无声**：核对 INMP441/MAX98357A 引脚（4/5/6、7/15/16）与 `NoAudioCodecSimplex` 参数；小智原版该板型的音频参数未改动。
+- **首次激活一直失败**：确认能访问 `https://api.tenclass.net/xiaozhi/ota/`；可在网页“AI/OTA 服务器地址”填自建服务地址后重启；网页“系统”栏会保留最近的系统提示（含激活码/错误）。
+
+## 9. 许可证
+
+- `xiaozhi-esp32`：MIT（本工程保留根目录 `LICENSE`）。
+- `cyber-tank-main`：MIT（其鱼缸渲染代码与美术资源移植于 `main/cyber/tide/`）。
+
+## 10. 修复记录（v2，对应实机反馈）
+
+### 10.1 配网页面扫描不到 WiFi（只能手输 SSID）
+
+**现象**：连接 `CyberTank-Setup-XXXX` 打开 `192.168.4.1` 后，列表一直为空，只能手动输入 SSID/密码。
+
+**根因与修复**（`managed_components/78__esp-wifi-connect`，已直接改在工程内）：
+- `WifiConfigurationAp::Start()` 原来先 `esp_wifi_scan_start()`、后创建 `scan_timer_`，且只有收到 `WIFI_EVENT_SCAN_DONE` 才启动重扫定时器。**首次扫描一旦失败（如刚 `esp_wifi_start()` + `esp_wifi_set_band_mode()` 后驱动尚未就绪）就再也没有任何重试**，列表永远为空。现改为：先创建定时器，延时 300 ms 再首扫；`StartScan()` 显式配置全信道主动扫描（`show_hidden=true`、80–250 ms），启动失败 2 s 后重试，6 s 未收到 `SCAN_DONE` 判定卡住并强制重扫，正常完成后 5 s 刷新。
+- `/scan` 请求时若列表为空且无扫描进行中，立即主动触发一次扫描，页面 5 s 轮询即可拿到结果。
+- `WIFI_EVENT_SCAN_DONE` 处理更稳健：校验 `esp_wifi_scan_get_ap_num/get_ap_records` 返回值，无结果/失败时调用 `esp_wifi_clear_ap_list()` 释放扫描缓存，再 `resize(got)` 为实际条数。
+- `/scan` JSON 对 SSID 做引号/反斜杠/控制字符转义并跳过无名的隐藏网络，避免个别热点名包含特殊字符导致整段 JSON 解析失败、页面显示空白。
+- `WifiManager::Initialize()` 中显式 `esp_wifi_set_country_code("CN", true)`，让扫描/连接覆盖 12、13 信道（国内路由器自动信道常用），默认国家策略只扫 1–11 信道。
+- `esp_wifi_set_band_mode()` 不再 `ESP_ERROR_CHECK` 硬断言，失败仅告警，避免个别芯片/驱动返回不支持时异常。
+
+### 10.2 IP 定位失败导致时间天气屏一直无天气
+
+**现象**：时钟屏只显示时间/`LOCATING`，温度高低温湿度不显示。
+
+**根因与修复**（`main/cyber/weather_service.cc`）：
+- 原实现只请求 `https://ipwho.is/?lang=zh-CN`，单点依赖 HTTPS + 证书包 + SNTP 对时，任一环节失败（链路不稳、TLS 握手峰值内存不足、端口受限）即定位失败。
+- 现改为**多源按序回退定位**，并优先明文 HTTP（不依赖 TLS/系统时间/大块内部 RAM）：
+  1. `http://ip-api.com/json/?lang=zh-CN&fields=status,country,regionName,city,lat,lon`
+  2. `http://ipwho.is/?lang=zh-CN`
+  3. `https://ipwho.is/?lang=zh-CN`
+  4. `https://ipinfo.io/json`
+  解析器分别适配三种响应结构（`lat/lon`、`latitude/longitude`、`loc` 逗号串，区域字段 `regionName/region`，英文/中文省名均可映射）。
+- 每个源 6.5 s 超时、总预算 22 s；全部失败才返回失败，下轮 60 s 后重试。
+- 若某源只返回省市名没有经纬度，用内置 34 个省级行政区省会坐标兜底（`ProvinceMap` 增加 `lat/lon`），保证 Open-Meteo 一定能取到天气。
+- Open-Meteo 先 HTTPS（9 s）失败自动退回 `http://api.open-meteo.com/...`（6.5 s）。
+- `WeatherService` 任务栈 8 KB → 10 KB，天气定位任务改为 **WiFi 一连接就开始**（原先要等鱼缸界面成功进入才启动），切到时间天气模式时数据已就绪；网页“重新定位省份”等待超时 9 s → 24 s 以覆盖多源回退耗时。
+- 网页 API `/api/location?mode=auto` 返回累计结果不变。
+
+**上板验证日志**：配网时看 `WifiConfigurationAp: WiFi scan started` / `WiFi scan done: N AP(s)`；联网后看 `CyberWx: Geo provider OK: ...`、`IP location: ...`、`Weather: ...`。
+
+## 11. 改进记录（v3）
+
+### 11.1 鱼缸界面左上角实时时间
+
+- `TankController::RenderFrame()` 鱼缸分支在 `tank::Compose()` 之后叠加 `DrawFishClockOverlay()`：5x7 点阵字体 `scale=2`（每字 10×14 px，约 64×20 px 底衬），位置 (8,8)；黑色底衬 + 白色文字 + 1px 黑色描边，在明亮水草/珊瑚背景上保持高对比。
+- 时间取 `time(nullptr)` + `localtime_r()`（CST-8），每秒刷新一次缓存；未对时（年份 < 2024）不显示，SNTP/小智对时后自动出现。显示为 `HH:MM`（24 小时制）；改动文件：`main/cyber/tank_controller.{h,cc}`。
+
+### 11.2 天气定位到城市 + 网页手动设置城市
+
+- **自动定位到城市**：`weather_service.cc` 的 `GeoResult` 增加 `city`，三种 IP 源分别解析 `city`；`WeatherSnapshot` 增加 `city[40]`，`location_name` 变为中文展示名（如“江苏镇江市”），`location_label` 改为时钟屏大写英文城市名（如 `ZHENJIANG`，通过 `FetchEnglishLabel()` 用 ip-api/ipwho 英文 locale 再查一次，失败回退省份英文名）。
+- **NVS 缓存版本**：新增 `loc_city` 键；读取缓存时若没有 `loc_city`（旧版省份级缓存）则丢弃并自动按城市级重新定位。
+- **手动设置城市**：网页“天气”卡片新增城市输入框 + `设置城市` 按钮；`GET /api/location?mode=manual&city=...`（URL 编码）→ `WeatherService::SetCityAndWait()` → 天气任务内 `ResolveCity()` 调 Open-Meteo 地理编码（`geocoding-api.open-meteo.com/v1/search`，HTTP 优先，HTTPS 回退）取城市级经纬度、中文市名（`admin2` 优先）、省名；保存 NVS 后立即刷新天气。
+  - 中文输入（如“镇江”）→ 网页显示“镇江市”，时钟屏英文标签查内置常用城市拼音表（159 个城市，如 `ZHENJIANG`），未收录城市回退所属省份英文名；英文/拼音输入（如 `Zhenjiang`）直接大写显示。
+  - 网页 API 处理中对查询串做百分号解码，`GetQueryParam` 缓冲区 128 → 384 以容纳 UTF-8 城市名。
+- 时钟屏 `DrawLocationLabel()` 对地点标签按最多 18 字符截断（scale=2 时 214 px），避免长城市名超出 240 px 屏幕。
+
+### 11.3 小智界面深色模式
+
+- 小智 `LcdDisplay` 构造时读取 `Settings("display").GetString("theme", "light")`；本工程在 `CompactWifiBoardLCD::InitializeLcdDisplay()` 创建 `TankDisplay` 之前写入 `display/theme = "dark"`（仅首次写入，之后不重复写 flash）。
+- 效果：小智对话界面（状态栏/气泡/字幕/表情）使用内置 `dark` 主题：黑底白字、深灰气泡、浅色边框。网页“系统”消息若显示 theme 亦为 `dark`。
+- 未改动小智上游主题逻辑；若要恢复浅色，可擦除 NVS `display` 命名空间或删除该段写入代码。

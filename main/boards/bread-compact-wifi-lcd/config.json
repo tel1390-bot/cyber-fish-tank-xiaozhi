@@ -1,0 +1,14 @@
+{
+    "type": "bread-compact-wifi-lcd",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "bread-compact-wifi-lcd",
+            "sdkconfig_append": [
+                "CONFIG_LCD_ST7789_240X240=y",
+                "CONFIG_LWIP_SNTP_MAX_SERVERS=3",
+                "CONFIG_ESP_TASK_WDT_TIMEOUT_S=15"
+            ]
+        }
+    ]
+}
