@@ -188,53 +188,61 @@ struct StreamConn {
     char ctype[48] = {0};
 
     bool Open(const char* url) {
-        std::string current(url ? url : "");
-        for (int redir = 0; redir < 5; ++redir) {
-            if (current.empty()) return false;
-            esp_http_client_config_t cfg = {};
-            cfg.url = current.c_str();
-            cfg.method = HTTP_METHOD_GET;
-            cfg.timeout_ms = 1200;
-            cfg.buffer_size = 2048;
-            cfg.buffer_size_tx = 512;
-            cfg.max_redirection_count = 4;
-            cfg.crt_bundle_attach = TimeValidForTls() ? esp_crt_bundle_attach : nullptr;
-            client = esp_http_client_init(&cfg);
-            if (!client) return false;
-            esp_http_client_set_header(client, "User-Agent", "Mozilla/5.0 (CyberTank)");
-            esp_http_client_set_header(client, "Accept", "*/*");
-            if (esp_http_client_open(client, 0) != ESP_OK) {
-                ESP_LOGW(kTag, "media connect failed: %.100s", current.c_str());
-                Close();
-                return false;
+        // 直播流偶发首次连接超时/5xx：最多重试 3 次，每次回到原始 URL 重新走重定向
+        for (int attempt = 0; attempt < 3 && !g_stop.load(); ++attempt) {
+            if (attempt > 0) {
+                ESP_LOGW(kTag, "retry media connect (%d/3)", attempt + 1);
+                vTaskDelay(pdMS_TO_TICKS(400));
             }
-            esp_http_client_fetch_headers(client);
-            const int code = esp_http_client_get_status_code(client);
-            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                char* loc = nullptr;
-                std::string next;
-                if (esp_http_client_get_header(client, "Location", &loc) == ESP_OK && loc) {
-                    next = ResolveUrl(current, loc);
+            std::string current(url ? url : "");
+            for (int redir = 0; redir < 5; ++redir) {
+                if (current.empty()) break;
+                esp_http_client_config_t cfg = {};
+                cfg.url = current.c_str();
+                cfg.method = HTTP_METHOD_GET;
+                cfg.timeout_ms = 3500;  // 国内直播流首次 DNS/TCP/首包常超过 1s
+                cfg.buffer_size = 2048;
+                cfg.buffer_size_tx = 512;
+                cfg.max_redirection_count = 4;
+                cfg.crt_bundle_attach = TimeValidForTls() ? esp_crt_bundle_attach : nullptr;
+                client = esp_http_client_init(&cfg);
+                if (!client) return false;
+                esp_http_client_set_header(client, "User-Agent", "Mozilla/5.0 (CyberTank)");
+                esp_http_client_set_header(client, "Accept", "*/*");
+                if (esp_http_client_open(client, 0) != ESP_OK) {
+                    ESP_LOGW(kTag, "media connect failed: %.100s", current.c_str());
+                    Close();
+                    break;  // 外层 attempt 重试
                 }
-                Close();
-                current = next;
-                continue;
+                esp_http_client_fetch_headers(client);
+                const int code = esp_http_client_get_status_code(client);
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    char* loc = nullptr;
+                    std::string next;
+                    if (esp_http_client_get_header(client, "Location", &loc) == ESP_OK && loc) {
+                        next = ResolveUrl(current, loc);
+                    }
+                    Close();
+                    current = next;
+                    continue;
+                }
+                if (code != 200 && code != 206) {
+                    ESP_LOGW(kTag, "media HTTP status=%d: %.100s", code, current.c_str());
+                    Close();
+                    if (code >= 400 && code < 500) return false;  // 4xx 为永久错误，不重试
+                    break;  // 5xx 等可恢复错误，外层 attempt 重试
+                }
+                char* ct = nullptr;
+                if (esp_http_client_get_header(client, "Content-Type", &ct) == ESP_OK && ct) {
+                    strlcpy(ctype, ct, sizeof(ctype));
+                }
+                char* mi = nullptr;
+                if (esp_http_client_get_header(client, "icy-metaint", &mi) == ESP_OK && mi) {
+                    metaint = atoi(mi);
+                    audio_left = metaint;
+                }
+                return true;
             }
-            if (code != 200 && code != 206) {
-                ESP_LOGW(kTag, "media HTTP status=%d: %.100s", code, current.c_str());
-                Close();
-                return false;
-            }
-            char* ct = nullptr;
-            if (esp_http_client_get_header(client, "Content-Type", &ct) == ESP_OK && ct) {
-                strlcpy(ctype, ct, sizeof(ctype));
-            }
-            char* mi = nullptr;
-            if (esp_http_client_get_header(client, "icy-metaint", &mi) == ESP_OK && mi) {
-                metaint = atoi(mi);
-                audio_left = metaint;
-            }
-            return true;
         }
         return false;
     }
@@ -522,7 +530,7 @@ bool PlayDirect(PlayCtx& ctx, const char* url) {
     if (!conn.Open(url)) return false;
     int n = conn.Read(ctx.io_buf, static_cast<int>(ctx.io_cap));
     int tries = 0;
-    while (n == 0 && !g_stop.load() && ++tries < 300) {
+    while (n == 0 && !g_stop.load() && ++tries < 700) {
         vTaskDelay(pdMS_TO_TICKS(5));
         n = conn.Read(ctx.io_buf, static_cast<int>(ctx.io_cap));
     }
@@ -531,6 +539,21 @@ bool PlayDirect(PlayCtx& ctx, const char* url) {
     if (type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) {
         ESP_LOGW(kTag, "unsupported stream type: ctype=%s", conn.ctype);
         return false;
+    }
+    // 直播 MP3 通常从帧中间开始下发，跳过到下一个帧同步头，避免开播爆音/解码器长时间 resync
+    if (type == ESP_AUDIO_SIMPLE_DEC_TYPE_MP3 && n > 2) {
+        int sync = -1;
+        for (int i = 0; i + 1 < n; ++i) {
+            if (ctx.io_buf[i] == 0xFF && (ctx.io_buf[i + 1] & 0xE0) == 0xE0 &&
+                (ctx.io_buf[i + 1] & 0xF6) != 0xF0) {
+                sync = i;
+                break;
+            }
+        }
+        if (sync > 0) {
+            memmove(ctx.io_buf, ctx.io_buf + sync, static_cast<size_t>(n - sync));
+            n -= sync;
+        }
     }
     SetState(MediaState::kBuffering);
     if (!EnsureDecoder(ctx, type)) return false;
@@ -609,7 +632,7 @@ bool PlaySegment(PlayCtx& ctx, const char* url) {
             if (!FeedDecoder(ctx, ctx.io_buf, static_cast<size_t>(got), false)) return false;
             ok = true;
         } else if (got == 0) {
-            if (++stall > 300) break;
+            if (++stall > 400) break;
             vTaskDelay(pdMS_TO_TICKS(5));
         } else {
             break;

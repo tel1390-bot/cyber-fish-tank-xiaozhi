@@ -88,7 +88,7 @@
 | 刷屏条带缓冲（8 行） | 内部 DMA | 3.84 KB |
 | 任务栈 `cyber_tank` / `cyber_wx` / `cyber_media` / httpd | PSRAM / PSRAM / PSRAM / 内部 | 6 / 10 / 14 / 8 KB（mdns 组件自建任务 3 KB） |
 
-- 应用：3,061,856 B（0x2eb860），`ota_0` 分区 0x3f0000（4.1 MB），余量 26%。
+- 应用：3,062,112 B（0x2eb960），`ota_0` 分区 0x3f0000（4.1 MB），余量 26%。
 - 静态 DIRAM / 运行时内部堆余量需上板看串口 `SystemInfo::PrintHeapStats()` 与 `CyberTank: TankController started | internal_free=...` 日志确认；若内部堆紧张，可先减 `cyber_wx` / httpd 栈或 mDNS 栈，或把天气请求改为更长间隔。
 
 ## 8. 上板排查清单
@@ -222,7 +222,7 @@
 - **预设目录**：电台 8 个（中国之声/经济之声/凤凰资讯为 HLS m3u8+TS；第一财经/上海新闻/广东新闻/陕西新闻/羊城交通为轻听 64k MP3）；音乐 8 个（怀旧音乐/清晨音乐/两广之声/广东音乐之声/北京音乐广播/上海动感101/上海经典947/江苏经典流行音乐，轻听 64k MP3）。播放地址来自 passport-os 验证过的公开直播源。
 - **播放器**：独立任务 `cyber_media`（PSRAM 栈 14 KB，优先级 4）。`esp_http_client` 流式读取（含重定向、HTTPS 证书包、`icy-metaint` 元数据剥离、UA 伪装），`esp_audio_simple_dec` 解码（MP3/AAC(ADTS)/FLAC/M4A/OGG/WAV/TS），单/双声道混为单声道并线性重采样到 24 kHz，再通过 `Board::GetAudioCodec()->OutputData()` 写入小智既有 I2S/MAX98357A 输出（不新增 I2S 占用；音量沿用系统音量设置）。
 - **HLS**：主列表自动跳转子列表，按顺序拉取分片并保持 TS 解码器跨分片复用；直播列表刷新时用 `last_seg` 避免重复播放，点播 `#EXT-X-ENDLIST` 播完停止。
-- **互斥与生命周期**：同一时间只播放一路；唤醒小智/进入配网/离开待机时 `TankController` 自动 `Stop()` 并让出音频通道；停止等待上限 3.5 s，HTTP 超时 1.2 s 保证及时退出。
+- **互斥与生命周期**：同一时间只播放一路；唤醒小智/进入配网/离开待机时 `TankController` 自动 `Stop()` 并让出音频通道；停止等待上限 3.5 s；HTTP 连接超时 3.5 s、失败最多重试 3 次，兼顾弱网可用性与及时退出。
 - **媒体屏**：第三个屏幕模式 `TankMode::kMedia`（霓虹黑：标题大字、RADIO/MUSIC 副标题、状态色、14 条跳动频谱、`WEB: CYBERTANK.LOCAL`），BOOT 单击按 鱼缸→时间天气→音乐电台 循环，网页/伴侣/语音工具也可切换。
 - **接口**：`GET /api/media?action=list` 返回目录 JSON；`play&kind=radio|music&index=N`；`stop`；`play_url&kind=...&url=<URL编码>&title=...`（http/https 直链或含 m3u8 的地址）；`/api/status` 增加 `media{kind,state,active,index,title,subtitle}`。
 
@@ -257,3 +257,31 @@
 1. **音乐不是 QQ 音乐/网易云账号点歌**：passport-os 的 QQ/网易云直连需要扫码登录与专用加密 API（数千行且强依赖其 UI/内存），本次以公开音乐台 + 自定义音频直链实现“音乐”能力，覆盖 8 个轻听音乐台与任意可公开访问的 MP3/AAC/FLAC/m3u8。后续如需账号点歌，可在此基础上接入。
 2. **未实物验证**：媒体出声、HLS 连续播放、媒体屏与唤醒互斥、伴侣实际连接需要在板子上确认；编译、链接与主机侧渲染已通过。
 3. **内存**：媒体任务栈与缓冲在 PSRAM；HTTPS 自定义流仍使用内部 RAM 做 TLS 握手，建议网络较紧时优先使用 HTTP 直播源。
+
+---
+
+## 15. 媒体源实测核验与播放健壮性（v6.1）
+
+### 15.1 全部预设源逐条实测（2026-12-31）
+
+用 `curl -r 0-2000`（UA 伪装）逐个请求 `media_catalog.cc` 内 13 个蜻蜓频道 ID 与 3 个 HLS 列表，结论：
+
+- **13 个蜻蜓 64k MP3 直播流全部返回 `HTTP 200 / audio/mpeg`**，且能持续读出几十 KB 音频数据（直播流会忽略 Range、从当前帧位置开始下发）。仅 `332`（北京音乐广播）首次请求出现一次连接超时，连续重试 3 次均 200，判定为偶发跨运营商抖动。
+- **3 个 HLS 列表均 200**：
+  - 中国之声为 **master playlist**（`#EXT-X-STREAM-INF`），子列表指向 `http://36.156.179.40/...?wsSession=...`，分片为带完整 query 的相对 TS（`1798721067.ts?wsSession=...&wsApp=HLS`）；`PlayHls` 的主列表跳转与 `ResolveUrl` 拼接均能正确解析（实测拼出的 URL 返回 `206 video/MP2T`，首字节 `0x47` 为 TS 同步头）。
+  - 经济之声、凤凰资讯为 media playlist，相对分片（含 `?txspiseq=`）同样可解析；分片返回 `video/mp2t`，首字节 `0x47`。
+- `DetectType` 对直播流的兜底路径有效：起始字节不是 MP3 帧头时依靠 `Content-Type: audio/mpeg` 判定为 MP3；TS 分片依靠 `0x47` 同步头/`mp2t` 判定为 TS。
+
+结论：**当前 8 电台 + 8 音乐台的源全部可用，无需替换**。另实测 39 个备用蜻蜓频道 ID 返回 200（`270 4906 1600 1926 4974 2808 1667 1883 5025 1652 1089 5013 1809 1610 4877 1902 1671 4875 4871 1739 1929 273 1612 1110 4979 2806 1669 1758 1272 1733 1949 3967 1840 336 266 1133 4886 4967`），后续若某台失效可从这批 ID 中挑选替换（网址格式 `http://lhttp.qingting.fm/live/<ID>/64k.mp3`）。
+
+### 15.2 据此做的健壮性修复（`media_player.cc`）
+
+1. `StreamConn::Open()`：连接超时 `1200 ms → 3500 ms`；新增最多 3 次连接重试（间隔 400 ms），每次回到**原始 URL** 重新走重定向（避免带临时 token 的重定向目标过期）；`esp_http_client_open()` 失败或 5xx 触发重试，4xx 视为永久错误直接返回。
+2. `PlayDirect()`：首包等待 `300×5 ms → 700×5 ms`（3.5 s）；**直播 MP3 帧头对齐**——首块数据若不是从帧同步头开始，向前扫描 `0xFF Ex`（排除 AAC ADTS）并丢弃前缀再喂解码器，减少开播爆音与解码器 resync 时间。
+3. `PlaySegment()`：分片短暂无数据容忍 `300×5 ms → 400×5 ms`（2 s）。
+
+对应的串口日志：`CyberMedia: retry media connect (2/3)` 表示发生过一次连接重试；`media connect failed` / `media HTTP status=` 连续出现 3 次才会最终置为 `error`。
+
+### 15.3 仍未实物验证
+
+以上均为**主机侧网络实测 + 代码路径核对**，尚未在 ESP32-S3 板子上实际出声验证。上板后请重点看 `CyberMedia: play ...` 与 `decoder opened` 类日志、HLS 分片是否连续、以及唤醒小智时是否按时停播。
