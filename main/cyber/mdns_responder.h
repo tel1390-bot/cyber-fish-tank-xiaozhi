@@ -2,7 +2,8 @@
 
 namespace cyber {
 
-// 轻量 mDNS 响应器：把 cybertank.local 解析到设备当前 STA IP（无需托管组件）
+// 使用 ESP-IDF 官方 espressif/mdns 组件发布 cybertank.local → 设备当前 STA IP
+// （支持多问题查询、QU 单播应答、QM 组播应答、探测/冲突处理与网卡切换）
 class MdnsResponder {
 public:
     static MdnsResponder& GetInstance();
@@ -12,7 +13,6 @@ private:
     MdnsResponder() = default;
     static void TaskEntry(void* arg);
     void TaskLoop();
-    void PublishAnnounce(int fd);
 
     bool started_ = false;
 };

@@ -22,7 +22,7 @@
 | **时间天气** | 温度/湿度/今日高低温/天气图标、城市英文标签；雨雪粒子；公网 IP 定位到城市（多源回退）+ 网页可手动设置城市 + Open-Meteo 天气 + NVS 缓存 |
 | **小智语音** | 离线唤醒词 **“小智小智”**（同时保留“你好小智”，XiaozhiWake small 模型）；INMP441 拾音 + MAX98357A 播放；WebSocket/MQTT 对话、表情/字幕、MCP、OTA 均由小智框架提供 |
 | **屏幕状态机** | 小智 `Idle`（待机）且 WiFi 已连接 → 显示鱼缸/时间天气；任何非待机状态（唤醒/聆听/说话/连接/激活/配网/升级）→ 立即切回小智 LVGL 界面（深色主题） |
-| **手机网页** | 联网后 `http://cybertank.local` 或设备 IP：统一控制台（见第 4 节） |
+| **手机网页** | 联网后 `http://cybertank.local`（官方 espressif/mdns 组件发布）或设备 IP：统一控制台（见第 4 节） |
 | **配网** | 首次启动/连接失败/网页点“重新配网” → 小智配网 AP：**`CyberTank-Setup-XXXX`**（无密码）→ `http://192.168.4.1` → 选 2.4GHz WiFi 保存 |
 | **实体按键 BOOT** | 待机（鱼缸/天气）：单击切换 鱼缸↔时间天气；双击投喂；长按 ≥0.8s 手动开始/停止小智对话（等价于说“小智小智”）；小智界面中：单击 = 开始/停止对话（原版行为）；启动阶段单击 = 进入配网 |
 | **状态灯 WS2812** | 小智原版 `SingleLed`（GPIO48）：按设备状态变色/呼吸（待机、聆听、说话、配网、升级等） |
@@ -89,6 +89,7 @@
 - 仓库不提交 `managed_components/`（约 760 MB，含 esp-sr / LVGL / 字体 / 唤醒模型等），首次运行 `tools\build.ps1` 时由 ESP-IDF 组件管理器自动从组件仓库下载（需联网）。
 - 配网组件 `78/esp-wifi-connect` 使用了本仓库修改版（扫描重试等修复，见 `docs/CYBER_TANK_INTEGRATION.md` 第 10 节），放在 `third_party/esp-wifi-connect/`，通过 `main/idf_component.yml` 的 `override_path` 自动生效，无需手工打补丁。
 - `tools\build.ps1` 默认使用作者本机路径 `G:\esp61\.espressif`；其他机器可设置环境变量 `IDF_TOOLS_PATH` / `IDF_PATH` / `IDF_VERSION` 指向自己的 ESP-IDF 安装。
+- `cybertank.local` 由 ESP-IDF 官方 `espressif/mdns`（^1.16.1）组件发布：在 `main/idf_component.yml` 中声明，首次构建自动下载；若手机浏览器不支持 `.local`（部分 Android 浏览器）或路由器开启了客户端隔离/关闭了组播，请直接用设备 IP 访问（网页“设备信息”卡片显示当前 IP）。
 
 ```powershell
 # 构建（板型 bread-compact-wifi-lcd，LCD 240x240，中文，唤醒词 xzwake_small，显示名“小智小智”）
@@ -115,7 +116,7 @@ python -m esptool --chip esp32s3 -p COMx -b 460800 write-flash 0x0 ^
 | `0x20000` | `release\cyber_tank_app.bin`（= `build\xiaozhi.bin`） | 应用（ota_0，4.1 MB 分区，余量 28%） |
 | `0x800000` | `release\assets.bin`（= `build\generated_assets.bin`） | 资源分区（字体/表情/提示音/唤醒模型，8 MB 分区） |
 
-> 整包 `release\cyber_fish_tank_xiaozhi_merged.bin` = 9,961,472 B（0x0..0x980000）；应用 `cyber_tank_app.bin` = 2,968,272 B（0x2d4ad0，28% 余量）。
+> 整包 `release\cyber_fish_tank_xiaozhi_merged.bin` = 9,961,472 B（0x0..0x980000）；应用 `cyber_tank_app.bin` = 3,007,952 B（0x2de5d0，27% 余量）。
 
 ## 7. 目录结构（本工程新增/改动部分）
 
@@ -133,7 +134,7 @@ cyber-fish-tank-xiaozhi/
 │  │  ├─ tank_controller.{h,cc}       #   空闲→鱼缸/唤醒→小智 调度、20FPS 渲染任务、SNTP、按键/网页命令
 │  │  ├─ web_server.{h,cc}            #   esp_http_server 统一 API（端口 80）
 │  │  ├─ web_pages.h                  #   新版统一手机控制页 HTML/CSS/JS
-│  │  └─ mdns_responder.{h,cc}        #   cybertank.local 轻量 mDNS 响应器
+│  │  └─ mdns_responder.{h,cc}        #   基于 espressif/mdns 组件发布 cybertank.local + _http._tcp
 │  ├─ boards/bread-compact-wifi-lcd/
 │  │  ├─ config.json                  # ★ 改为 CONFIG_LCD_ST7789_240X240=y（+ SNTP 3 服务器、WDT 15s）
 │  │  ├─ wake_defaults.json           # ★ 默认唤醒词：小智小智 [345,387,345,387] + 你好小智
@@ -161,11 +162,12 @@ cyber-fish-tank-xiaozhi/
 
 | 项目 | 结果 |
 | --- | --- |
-| `tools/build.ps1`（ESP-IDF v6.1 + xiaozhi-esp32 v2.8.1，`bread-compact-wifi-lcd` 240×240） | 通过，`xiaozhi.bin` = 0x2d4ad0（2,968,272 B），ota_0 分区余量 28% |
+| `tools/build.ps1`（ESP-IDF v6.1 + xiaozhi-esp32 v2.8.1，`bread-compact-wifi-lcd` 240×240） | 通过，`xiaozhi.bin` = 0x2de5d0（3,007,952 B），ota_0 分区余量 28% |
 | 唤醒词资产 `build/generated_assets.bin` | 内含 `xiaozhi_wake` small 模型 + 默认关键词 `小智小智 [345,387,345,387]`、`你好小智 [216,115,345,387]`（token 由 `xz_wake_parse_pronunciation` 验证） |
 | `release\cyber_fish_tank_xiaozhi_merged.bin` | 9,961,472 B（0x980000）；按 `partitions/v2/16m.csv` 合并（0x0 bootloader、0x8000 分区表、0xd000 ota_data、0x20000 app、0x800000 assets） |
 | 统一控制页 JS/DOM | `node --check` 通过；37 个 DOM id 被 JS 引用的 id 全部存在，无缺失 |
 | 鱼缸/时间天气渲染代码 | 由前一版（v0.4）主机侧 `g++` 编译渲染验证（240×240 PNG 目检）；本工程仅改接 `TankDisplay` 原始刷屏与 `TankController` 调度，渲染核心未改 |
 | 实机（点屏/唤醒/对话/配网/网页） | **未验证**，上板后请按 `docs/CYBER_TANK_INTEGRATION.md` 第 5 节逐项排查 |
 | v2 修复：配网扫描 / IP 定位 | 扫描改为定时器重试 + `/scan` 主动触发 + CN 全信道 + JSON 转义；定位改为 ip-api/ipwho.is/ipinfo 多源回退（HTTP 优先）+ 省会坐标兜底 + Open-Meteo HTTPS→HTTP |
-| v3 改进：鱼缸时间 / 城市级天气 / 深色小智 | 鱼缸左上角高对比时间；自动定位到城市（中文展示 + 英文城市标签）并支持网页手动设城市（Open-Meteo 地理编码）；小智界面持久化为 `display/theme=dark`；编译通过（`0x2d4ad0`） |
+| v3 改进：鱼缸时间 / 城市级天气 / 深色小智 | 鱼缸左上角高对比时间；自动定位到城市（中文展示 + 英文城市标签）并支持网页手动设城市（Open-Meteo 地理编码）；小智界面持久化为 `display/theme=dark` |
+| v4 修复：`cybertank.local` 无法解析 | 废弃自写单播应答器，改用官方 `espressif/mdns` 组件发布 `cybertank.local` + `_http._tcp:80`；编译通过（`0x2de5d0`） |

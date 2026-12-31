@@ -1260,6 +1260,7 @@ if(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD)
         esp_wifi
         esp_netif
         nvs_flash
+        mdns
     )
 endif()
 idf_component_register(SRCS ${SOURCES}

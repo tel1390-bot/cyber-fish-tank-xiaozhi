@@ -33,7 +33,7 @@
 
 1. **WiFi 状态**（`78/esp-wifi-connect` 的 `WifiManager`）：`IsConnected() && !IsConfigMode()` 时：
    - 首次启动 SNTP：`setenv("TZ","CST-8")` + `esp_netif_sntp` 三服务器；
-   - 首次启动 mDNS 响应器（`cybertank.local` → 当前 STA IP）；
+   - 首次联网后启动官方 `espressif/mdns`（`cybertank.local` → 当前 STA IP，`_http._tcp:80`）；
    - 若统一网页服务未运行且距上次尝试 >3s，则 `WebServer::Start()`（端口 80）。
    - 非联网/配网状态：停止网页服务（把 80 端口让给小智配网页）。
 2. **网页“重新配网”**：`RequestWifiConfig()` 记录时间戳，350ms 后（让 HTTP 响应先发出）停止网页服务、退出鱼缸模式、`static_cast<WifiBoard&>(Board::GetInstance()).EnterWifiConfigMode()`。
@@ -86,9 +86,9 @@
 | 天气响应缓冲 | PSRAM | 6 KB |
 | 状态 JSON 缓冲 | PSRAM | 2.3 KB |
 | 刷屏条带缓冲（8 行） | 内部 DMA | 3.84 KB |
-| 任务栈 `cyber_tank` / `cyber_wx` / `cyber_mdns` / httpd | 内部 | 6 / 8 / 3 / 8 KB |
+| 任务栈 `cyber_tank` / `cyber_wx` / httpd | 内部 | 6 / 10 / 8 KB（mdns 组件自建任务） |
 
-- 应用：2,968,272 B（0x2d4ad0），`ota_0` 分区 0x3f0000（4.1 MB），余量 28%。
+- 应用：3,007,952 B（0x2de5d0），`ota_0` 分区 0x3f0000（4.1 MB），余量 27%。
 - 静态 DIRAM / 运行时内部堆余量需上板看串口 `SystemInfo::PrintHeapStats()` 与 `CyberTank: TankController started | internal_free=...` 日志确认；若内部堆紧张，可先减 `cyber_wx` / httpd 栈或 mDNS 栈，或把天气请求改为更长间隔。
 
 ## 8. 上板排查清单
@@ -107,7 +107,7 @@
 - **唤醒后屏幕仍停在鱼缸/花屏**：确认 `TankDisplay::IoDone` 已被注册且 `lv_display_flush_ready` 正常（可加日志）；检查 `ExitTankMode` 是否被 `state!=Idle` 触发（看 `XiaoZhi UI on screen` 日志）。若 LVGL 界面只恢复一半，多为退出时最后一个条带 DMA 未完成，可在 `ExitTankMode` 前 `xSemaphoreTake(dma_sem_)` 等一拍。
 - **鱼缸显示方向/颜色不对**：改 `main/boards/bread-compact-wifi-lcd/config.h` 对应 `DISPLAY_MIRROR_*` / `DISPLAY_INVERT_COLOR`，条带刷屏与 LVGL 共用面板配置。
 - **鱼缸模式帧率低/卡顿**：把 `kFishFrameMs` 调大到 66（15 FPS），或减少 `kStripLines` 到 8 以下（条带更多、DMA 缓冲更小）；检查 `DrawRawFrame` 是否 DMA 超时（日志 `strip DMA timeout`）。
-- **网页 80 端口打不开**：看是否仍处于配网模式（此时 80 被小智配网页占用），或 `httpd_start failed` 重试日志；访问 `http://设备IP/`，mDNS 不可用时不影响 IP 访问。
+- **网页打不开 / `cybertank.local` 无法解析**：确认设备与手机在同一 2.4GHz WiFi 且路由器未开启 AP 隔离/关闭组播；串口应出现 `CyberMdns: mDNS ready: http://cybertank.local -> x.x.x.x`。Android 部分浏览器/系统不解析 `.local`，属客户端限制，请改用设备 IP（网页“设备信息”卡片、串口日志或路由器后台均可看到）。
 - **唤醒词不灵敏/误唤醒**：编辑 `wake_defaults.json` 的 `keywords`（可只留 `小智小智`），调 `sensitivity_offset`（负值更灵敏），重新构建（assets 会重新生成，需整包烧录）；或使用小智 `xiaozhi-assets-generator` 生成自定义 assets。
 - **无声音/麦克风无声**：核对 INMP441/MAX98357A 引脚（4/5/6、7/15/16）与 `NoAudioCodecSimplex` 参数；小智原版该板型的音频参数未改动。
 - **首次激活一直失败**：确认能访问 `https://api.tenclass.net/xiaozhi/ota/`；可在网页“AI/OTA 服务器地址”填自建服务地址后重启；网页“系统”栏会保留最近的系统提示（含激活码/错误）。
@@ -172,3 +172,24 @@
 - 小智 `LcdDisplay` 构造时读取 `Settings("display").GetString("theme", "light")`；本工程在 `CompactWifiBoardLCD::InitializeLcdDisplay()` 创建 `TankDisplay` 之前写入 `display/theme = "dark"`（仅首次写入，之后不重复写 flash）。
 - 效果：小智对话界面（状态栏/气泡/字幕/表情）使用内置 `dark` 主题：黑底白字、深灰气泡、浅色边框。网页“系统”消息若显示 theme 亦为 `dark`。
 - 未改动小智上游主题逻辑；若要恢复浅色，可擦除 NVS `display` 命名空间或删除该段写入代码。
+
+## 12. 修复记录（v4）：`http://cybertank.local` 无法访问
+
+**原因**：原 `mdns_responder.cc` 为自写极简应答器，存在多处不符合 RFC 6762 的实现：
+- 对普通组播查询（QU=0）只回**单播**到查询源端口，而 iOS/macOS/Windows 等解析器要求组播应答（224.0.0.251:5353）或 QU 置位的单播应答，因此常常被丢弃；
+- 只解析并应答报文里的**第一个问题**，客户端一次查询同时带 A + AAAA（QDCOUNT=2）且 AAAA 在前时，A 记录永远不会被回答；
+- 未做 mDNS 探测/冲突处理、未处理 legacy 单播查询（源端口≠5353）、组播成员绑定 `INADDR_ANY` 等。
+
+**修复**：
+- 引入 ESP-IDF 官方 `espressif/mdns` 组件（`^1.16.1`，写入 `main/idf_component.yml`，仅对 `BOARD_TYPE_BREAD_COMPACT_WIFI_LCD` 生效；`main/CMakeLists.txt` 增加 `mdns` 依赖）。
+- `main/cyber/mdns_responder.cc` 改为在 STA 连上 WiFi 并取得 IP 后调用：
+  - `mdns_init()`、`mdns_hostname_set("cybertank")`（→ `cybertank.local`）、`mdns_instance_name_set("Cyber Tank")`；
+  - `mdns_service_add(nullptr, "_http", "_tcp", 80, txt, 2)` 发布 HTTP 服务；
+  - 串口日志 `CyberMdns: mDNS ready: http://cybertank.local -> <IP> (HTTP :80)`。
+- 官方组件自动处理 QM 组播/QU 单播应答、多问题查询、AAAA(A) 响应、探测与冲突、网卡/IP 变化。
+
+**仍无法访问时的排查（客户端/路由器因素）**：
+1. 部分 **Android 浏览器/系统不解析 `.local`**（系统无 mDNS 到浏览器解析链路），请改用设备 IP；iOS Safari / macOS / Windows 10+ 支持 `.local`。
+2. 路由器开启 **AP 隔离 / 访客网络 / 组播过滤（IGMP snooping 误拦）** 时，局域网 mDNS 无法互通，请关闭或改用 IP。
+3. 手机连接的是 5GHz SSID 而设备连的是 2.4GHz 另一个隔离网段时无法互通；确保同一网段。
+4. 用设备 IP 打开网页后，“设备信息”卡片会显示当前 IP，可加入浏览器书签。

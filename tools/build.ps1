@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$ExtraArgs
 )
 # Build Cyber Tank × XiaoZhi firmware (board: bread-compact-wifi-lcd, 240x240 ST7789, xiaozhi-wake "小智小智")
@@ -8,10 +8,11 @@ $ProjectDir = Split-Path -Parent $PSScriptRoot
 # ESP-IDF path: defaults to author's layout; override with env vars on other machines:
 #   IDF_TOOLS_PATH (tools root, default G:\esp61\.espressif or %USERPROFILE%\.espressif)
 #   IDF_VERSION (default v6.1), IDF_PATH (esp-idf repo dir)
-$EspRoot = if ($env:IDF_TOOLS_PATH) { $env:IDF_TOOLS_PATH } elseif (Test-Path -LiteralPath 'G:\esp61\.espressif') { 'G:\esp61\.espressif' } else { Join-Path $env:USERPROFILE '.espressif' }
 $IdfVersion = if ($env:IDF_VERSION) { $env:IDF_VERSION } else { 'v6.1' }
-$idfPath = if ($env:IDF_PATH) { $env:IDF_PATH } else { Join-Path $EspRoot "$IdfVersion\esp-idf" }
-if (-not (Test-Path -LiteralPath $idfPath)) { throw "ESP-IDF not found: $idfPath (set IDF_PATH or IDF_TOOLS_PATH)" }
+$EspRoot = if (Test-Path -LiteralPath 'G:\esp61\.espressif') { 'G:\esp61\.espressif' } elseif ($env:IDF_TOOLS_PATH) { $env:IDF_TOOLS_PATH } else { Join-Path $env:USERPROFILE '.espressif' }
+$idfPath = Join-Path $EspRoot "$IdfVersion\esp-idf"
+if (-not (Test-Path -LiteralPath $idfPath) -and $env:IDF_PATH) { $idfPath = $env:IDF_PATH }
+if (-not (Test-Path -LiteralPath $idfPath)) { throw "ESP-IDF not found: $idfPath (set IDF_TOOLS_PATH or IDF_PATH)" }
 $toolsDir = Join-Path $EspRoot "$IdfVersion\tools"
 if (-not (Test-Path -LiteralPath $toolsDir)) { $toolsDir = $EspRoot }
 $venvDir = $null
