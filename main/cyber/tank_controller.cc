@@ -9,8 +9,10 @@
 #include "application.h"
 #include "board.h"
 #include "device_state.h"
+#include "led/led.h"
 #include "wifi_board.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -20,6 +22,7 @@
 #include <esp_netif_sntp.h>
 #include <esp_random.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <freertos/task.h>
 #include <sys/time.h>
 #include <time.h>
@@ -33,7 +36,7 @@ namespace {
 
 constexpr int kFrameW = 240;
 constexpr int kFrameH = 240;
-constexpr int64_t kIdleDebounceMs = 3000;  // 进入待机后延迟 3s 再显示鱼缸（避免对话刚结束就切走）
+constexpr int64_t kIdleDebounceMs = 2000;  // 小智对话结束后无对话超过 2s 自动回到首页
 constexpr int64_t kFishFrameMs = 50;       // 鱼缸 20 FPS（SPI 同步刷屏 + 渲染预算）
 constexpr int64_t kPreviewIntervalMs = 150;
 
@@ -59,6 +62,23 @@ void DrawFishClockOverlay(uint16_t* fb, int hour, int minute) {
     gfx::ClockScreen::DrawText(fb, x, y, text, kScale, 0xFFFF);
 }
 
+// HSV(0..255) → RGB，板载 WS2812 律动/彩灯用
+void HsvToRgb(uint8_t h, uint8_t s, uint8_t v, uint8_t* r, uint8_t* g, uint8_t* b) {
+    const uint16_t region = static_cast<uint16_t>(h / 43);
+    const uint8_t rem = static_cast<uint8_t>((static_cast<uint16_t>(h) - region * 43) * 6);
+    const uint8_t p = static_cast<uint8_t>((static_cast<uint16_t>(v) * (255 - s)) >> 8);
+    const uint8_t q = static_cast<uint8_t>((static_cast<uint16_t>(v) * (255 - ((static_cast<uint16_t>(s) * rem) >> 8))) >> 8);
+    const uint8_t t = static_cast<uint8_t>((static_cast<uint16_t>(v) * (255 - ((static_cast<uint16_t>(s) * (255 - rem)) >> 8))) >> 8);
+    switch (region) {
+        case 0: *r = v; *g = t; *b = p; break;
+        case 1: *r = q; *g = v; *b = p; break;
+        case 2: *r = p; *g = v; *b = t; break;
+        case 3: *r = p; *g = q; *b = v; break;
+        case 4: *r = t; *g = p; *b = v; break;
+        default: *r = v; *g = p; *b = q; break;
+    }
+}
+
 }  // namespace
 
 TankController& TankController::GetInstance() {
@@ -68,7 +88,7 @@ TankController& TankController::GetInstance() {
 
 const char* TankController::ModeNameOf(TankMode mode) {
     switch (mode) {
-        case TankMode::kClock: return "时间天气";
+        case TankMode::kClock: return "首页时钟收音机";
         case TankMode::kMedia: return "音乐电台";
         default: return "鱼缸";
     }
@@ -86,13 +106,10 @@ void TankController::Init(TankDisplay* display) {
     }
     memset(frame_, 0, static_cast<size_t>(kFrameW) * kFrameH * sizeof(uint16_t));
     tank::Start(esp_random() & 0xFFFFu);
-    // 渲染任务栈放到 PSRAM，给语音/TLS 留出内部 RAM（栈只在渲染时使用，PSRAM 访问足够）
-    if (xTaskCreatePinnedToCoreWithCaps(TaskEntry, "cyber_tank", 6144, this, 3,
-                                        reinterpret_cast<TaskHandle_t*>(&task_), 1,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        xTaskCreatePinnedToCore(TaskEntry, "cyber_tank", 6144, this, 3,
-                                reinterpret_cast<TaskHandle_t*>(&task_), 1);
-    }
+    // 渲染任务栈必须位于内部 RAM：任务内会懒加载 WeatherService::Init() 读写 NVS，
+    // Flash 读写时 cache 关闭并校验 esp_task_stack_is_sane_cache_disabled()，PSRAM 栈会触发断言。
+    xTaskCreatePinnedToCore(TaskEntry, "cyber_tank", 6144, this, 3,
+                            reinterpret_cast<TaskHandle_t*>(&task_), 1);
     ESP_LOGI(TAG, "TankController started | reset=%s | internal_free=%u B | psram_free=%u KB",
              Board::ResetReasonName(esp_reset_reason()),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
@@ -110,9 +127,60 @@ void TankController::RequestMode(TankMode mode) {
 }
 
 void TankController::ToggleMode() {
-    // 鱼缸 -> 时间天气 -> 音乐电台 -> 鱼缸
+    // 首页 -> 鱼缸 -> 音乐电台 -> 首页
     const uint8_t next = static_cast<uint8_t>((static_cast<uint8_t>(Mode()) + 1) % 3);
     RequestMode(static_cast<TankMode>(next));
+}
+
+void TankController::RequestRadio(RadioCmd cmd) {
+    radio_cmd_.store(static_cast<uint8_t>(cmd));
+}
+
+void TankController::ProcessRadioCommand() {
+    const uint8_t raw = radio_cmd_.exchange(0);
+    if (raw == 0) return;
+    auto& player = MediaPlayer::GetInstance();
+    const MediaStatus st = player.Status();
+    const RadioCmd cmd = static_cast<RadioCmd>(raw);
+    const bool music = st.kind == MediaKind::kMusic;
+    int idx = st.index >= 0 ? st.index : 0;
+    bool ok = true;
+
+    switch (cmd) {
+        case RadioCmd::kToggle:
+            if (player.IsActive()) {
+                player.Stop();
+                ESP_LOGI(TAG, "Radio paused");
+                return;
+            }
+            if (music) ok = player.PlayMusic(idx);
+            else ok = player.PlayRadio(idx);
+            break;
+        case RadioCmd::kNext: {
+            const int count = music ? player.MusicCount() : player.RadioCount();
+            idx = (idx + 1) % count;
+            ok = music ? player.PlayMusic(idx) : player.PlayRadio(idx);
+            break;
+        }
+        case RadioCmd::kPrev: {
+            const int count = music ? player.MusicCount() : player.RadioCount();
+            idx = (idx - 1 + count) % count;
+            ok = music ? player.PlayMusic(idx) : player.PlayRadio(idx);
+            break;
+        }
+        case RadioCmd::kBand: {
+            const bool next_music = !music;
+            ok = next_music ? player.PlayMusic(0) : player.PlayRadio(0);
+            ESP_LOGI(TAG, "Radio band -> %s", next_music ? "MUSIC" : "RADIO");
+            break;
+        }
+        case RadioCmd::kCycleView:
+            ToggleMode();
+            return;
+        default:
+            return;
+    }
+    if (!ok) ESP_LOGW(TAG, "Radio command %u failed", raw);
 }
 
 void TankController::RequestFeed() {
@@ -158,6 +226,7 @@ gfx::ClockWeather TankController::BuildClockWeather() const {
     cw.humidity = s.humidity;
     cw.code = s.code;
     strlcpy(cw.location_label, s.location_label, sizeof(cw.location_label));
+    strlcpy(cw.location_name, s.location_name, sizeof(cw.location_name));
     return cw;
 }
 
@@ -180,6 +249,9 @@ void TankController::StartWebServicesIfNeeded() {
 }
 
 void TankController::ProcessCommands() {
+    ProcessRadioCommand();
+    MediaPlayer::GetInstance().Tick();
+
     const uint8_t pm = pending_mode_.exchange(0xFF);
     if (pm != 0xFF && pm <= 2 && pm != mode_.load()) {
         mode_.store(pm);
@@ -200,6 +272,59 @@ void TankController::ProcessCommands() {
         feed_last_.store(fed);
         feed_done_seq_.store(req);
         if (tank_shown_.load()) last_frame_ms_ = 0;
+    }
+}
+
+void TankController::UpdateLed(int64_t now_ms) {
+    Led* led = Board::GetInstance().GetLed();
+    if (!led) return;
+    if (now_ms - led_last_ms_ < 33) return;  // ~30 FPS，WS2812 刷新不至于占太多
+    led_last_ms_ = now_ms;
+
+    // 1) 整点 / 半点彩灯：整点亮 25 s，半点亮 15 s（按秒判断，不用额外定时器）
+    struct tm tmv = {};
+    const time_t t = time(nullptr);
+    localtime_r(&t, &tmv);
+    const bool time_valid = (tmv.tm_year + 1900) >= 2024;
+    bool chime = false;
+    if (time_valid) {
+        if (tmv.tm_min == 0) {
+            chime = tmv.tm_sec < 25;
+        } else if (tmv.tm_min == 30) {
+            chime = tmv.tm_sec < 15;
+        }
+    }
+    if (chime) {
+        if (led_mode_ != 2) ESP_LOGI(TAG, "chime led on (%02d:%02d)", tmv.tm_hour, tmv.tm_min);
+        led_mode_ = 2;
+        const float spin = static_cast<float>(now_ms % 2400) / 2400.0f;
+        const uint8_t hue = static_cast<uint8_t>(spin * 255.0f);
+        const float breath =
+            0.55f + 0.45f * sinf(static_cast<float>(now_ms % 1100) / 1100.0f * 6.28318f);
+        uint8_t r = 0, g = 0, b = 0;
+        HsvToRgb(hue, 255, static_cast<uint8_t>(45.0f + 165.0f * breath), &r, &g, &b);
+        led->SetDirectColor(r, g, b);
+        return;
+    }
+
+    // 2) 电台/音乐播放中：色相跟频谱重心（音调高低），亮度跟音量
+    auto& player = MediaPlayer::GetInstance();
+    const MediaStatus ms = player.Status();
+    if (player.IsActive() && ms.state == MediaState::kPlaying) {
+        led_mode_ = 1;
+        const MediaVisual vis = GetVisual();
+        const uint8_t hue = static_cast<uint8_t>(70 + (static_cast<uint16_t>(vis.centroid) * 150) / 255);
+        const uint8_t val = static_cast<uint8_t>(8 + (static_cast<uint16_t>(vis.level) * 112) / 255);
+        uint8_t r = 0, g = 0, b = 0;
+        HsvToRgb(hue, 225, val, &r, &g, &b);
+        led->SetDirectColor(r, g, b);
+        return;
+    }
+
+    // 3) 其余情况交回设备状态机（只在切回来时刷一次，避免和状态机打架）
+    if (led_mode_ != 0) {
+        led_mode_ = 0;
+        led->OnStateChanged();
     }
 }
 
@@ -250,11 +375,13 @@ void TankController::RenderFrame(int64_t now_ms) {
         return;
     }
 
-    // 时间天气
+    // 首页：时钟 + 日期 + 城市天气 + 下方网络收音机
     const WeatherSnapshot wx = WeatherService::GetInstance().Snapshot();
     const bool precip = wx.weather_valid && wx.location_valid &&
                         (WeatherService::IsRainCode(wx.code) || WeatherService::IsSnowCode(wx.code));
-    const int64_t interval = precip ? 100 : 1000;
+    const MediaStatus ms = MediaPlayer::GetInstance().Status();
+    const bool radio_anim = MediaPlayer::GetInstance().IsActive();
+    const int64_t interval = (precip || radio_anim) ? 100 : 1000;
     if (!clock_dirty_ && now_ms - last_clock_draw_ms_ < interval) return;
 
     const time_t t = time(nullptr);
@@ -262,7 +389,23 @@ void TankController::RenderFrame(int64_t now_ms) {
     localtime_r(&t, &tm_val);
     const bool time_valid = (tm_val.tm_year + 1900) >= 2024;
     const gfx::ClockWeather cw = BuildClockWeather();
-    clock_screen_.DrawClock(frame_, cw, tm_val, time_valid, 0.0f);
+    gfx::HomeRadio hr;
+    hr.active = MediaPlayer::GetInstance().IsActive();
+    hr.playing = ms.state == MediaState::kPlaying;
+    hr.buffering = ms.state == MediaState::kConnecting || ms.state == MediaState::kBuffering;
+    hr.error = ms.state == MediaState::kError;
+    const bool music = ms.kind == MediaKind::kMusic;
+    hr.total = music ? MediaPlayer::MusicCount() : MediaPlayer::RadioCount();
+    hr.index = ms.index >= 0 ? ms.index + 1 : 1;
+    if (ms.kind == MediaKind::kNone || ms.index < 0) {
+        strlcpy(hr.name, "中国之声", sizeof(hr.name));
+        strlcpy(hr.subtitle, "CHINA VOICE", sizeof(hr.subtitle));
+    } else {
+        strlcpy(hr.name, ms.title, sizeof(hr.name));
+        strlcpy(hr.subtitle, ms.ascii_title, sizeof(hr.subtitle));
+    }
+    clock_screen_.DrawHome(frame_, cw, tm_val, time_valid, hr,
+                           static_cast<float>(now_ms % 100000) * 0.004f);
     if (display_->DrawRawFrame(frame_)) {
         clock_dirty_ = false;
         last_clock_draw_ms_ = now_ms;
@@ -282,6 +425,8 @@ void TankController::TaskLoop() {
 
         const bool sta_ok = wm.IsConnected() && !wm.IsConfigMode();
         if (sta_ok) {
+            // 限制发射功率到 7dBm，降低 USB 供电下 WiFi 峰值电流
+            esp_wifi_set_max_tx_power(28);
             if (!sntp_started_) {
                 sntp_started_ = true;
                 setenv("TZ", "CST-8", 1);
@@ -363,6 +508,7 @@ void TankController::TaskLoop() {
         }
 
         ProcessCommands();
+        UpdateLed(now_ms);
 
         if (tank_shown_.load()) {
             RenderFrame(now_ms);

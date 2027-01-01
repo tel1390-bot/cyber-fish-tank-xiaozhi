@@ -1,0 +1,2 @@
+d81ed76e7c0ca7d7a367da04bc20d4ee755c827813d72ea8516e58b393f1e41c  xzwk-v1-tiny.xzwk
+b0dfaa78ac1193d5dc64c0db5fffd8b0e2befc9d269057db2739a2f5d0ccc7b2  xzwk-v1-small.xzwk

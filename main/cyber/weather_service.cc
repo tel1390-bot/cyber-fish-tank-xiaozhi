@@ -26,6 +26,14 @@ constexpr const char* kNvsNs = "tank_cfg";
 constexpr size_t kRespCap = 6144;
 constexpr uint32_t kWeatherRefreshMs = 15UL * 60UL * 1000UL;
 constexpr uint32_t kRetryGuardMs = 60UL * 1000UL;
+// 首次开机（NVS 里没有历史位置）时使用的默认城市：本机常驻江苏丹阳，
+// 直接用本地城市出天气，避免运营商 IP 库把丹阳判成“南京”。
+constexpr const char* kDefaultCity = "丹阳";
+constexpr const char* kDefaultCityEn = "DANYANG";
+constexpr float kDefaultLat = 32.0000f;  // 丹阳市中心
+constexpr float kDefaultLon = 119.6000f;
+// 位置缓存版本：改动定位策略时递增，旧缓存自动作废重新定位
+constexpr uint8_t kLocVer = 2;
 
 struct ProvinceMap {
     const char* zh;
@@ -310,6 +318,8 @@ struct GeoResult {
     float lon = 0.0f;
     char region[64] = {0};
     char city[48] = {0};
+    char district[48] = {0};  // 国内库能给到区县级（如“丹阳市”），用于纠正到实际所在地
+    char ip[40] = {0};        // 本次探测到的公网 IP，供下一步择优细化
 };
 
 bool GeoCoordsValid(float lat, float lon) {
@@ -373,13 +383,143 @@ bool ParseGeoIpInfo(const char* buf, size_t len, GeoResult* out) {
     return out->region[0] != 0;
 }
 
+// api.vore.top: {"ipdata":{"info1":"江苏省","info2":"镇江市","info3":"丹阳市"},"ipinfo":{"lng":"119.58","lat":"31.99"}}
+// 该站点已长期不可用（返回 4xx/连接失败），保留解析器仅作历史参考，主管道不再调用。
+[[maybe_unused]] bool ParseGeoVore(const char* buf, size_t len, GeoResult* out) {
+    const char* end = buf + len;
+    char lng[24] = {0};
+    char lat[24] = {0};
+    if (JsonGetString(buf, end, "\"info1\"", out->region, sizeof(out->region))) {
+        JsonGetString(buf, end, "\"info2\"", out->city, sizeof(out->city));
+        JsonGetString(buf, end, "\"info3\"", out->district, sizeof(out->district));
+    }
+    if (JsonGetString(buf, end, "\"lng\"", lng, sizeof(lng)) &&
+        JsonGetString(buf, end, "\"lat\"", lat, sizeof(lat))) {
+        out->lat = strtof(lat, nullptr);
+        out->lon = strtof(lng, nullptr);
+    }
+    return out->region[0] != 0;
+}
+
+// qifu-api.baidubce.com: {"data":{"province":"江苏省","city":"镇江市","district":"丹阳市","location":"119.58,31.99"}}
+// 接口路径已失效（404），改为 ipip.net + 百度 open data，解析器保留备用。
+[[maybe_unused]] bool ParseGeoBaiduQifu(const char* buf, size_t len, GeoResult* out) {
+    const char* end = buf + len;
+    char loc[40] = {0};
+    JsonGetString(buf, end, "\"province\"", out->region, sizeof(out->region));
+    JsonGetString(buf, end, "\"city\"", out->city, sizeof(out->city));
+    JsonGetString(buf, end, "\"district\"", out->district, sizeof(out->district));
+    if (JsonGetString(buf, end, "\"location\"", loc, sizeof(loc))) {
+        float lat = 0.0f, lon = 0.0f;
+        if (sscanf(loc, "%f,%f", &lon, &lat) == 2) {  // 百度返回 "经度,纬度"
+            out->lat = lat;
+            out->lon = lon;
+        }
+    }
+    return out->region[0] != 0 || out->city[0] != 0;
+}
+
 struct GeoProvider {
     const char* url;
     bool (*parse)(const char*, size_t, GeoResult*);
 };
 
-// 国内网络环境优先走明文 HTTP（不依赖 TLS 握手 / 系统时间 / 证书包 / 大块内部内存），
-// 再依次退回 HTTPS 源，避免单一 ipwho.is 不可达导致定位永远失败。
+// 把“江苏省镇江市丹阳市”这类整串中文地名切成 省 / 市 / 区县
+void SplitCnRegion(char* s, GeoResult* out) {
+    char* sp = strchr(s, ' ');
+    if (sp) *sp = 0;  // 空格后面多是运营商名（移动/联通），直接丢掉
+    char* p = s;
+    char* sh = strstr(p, "省");
+    if (sh) {
+        const size_t n = static_cast<size_t>(sh - p) + 3;  // “省”为 3 字节
+        if (n < sizeof(out->region)) {
+            memcpy(out->region, p, n);
+            out->region[n] = 0;
+        }
+        p = sh + 3;
+    }
+    char* ci = strstr(p, "市");
+    if (ci) {
+        const size_t n = static_cast<size_t>(ci - p) + 3;
+        if (n < sizeof(out->city)) {
+            memcpy(out->city, p, n);
+            out->city[n] = 0;
+        }
+        p = ci + 3;
+    }
+    if (*p) {
+        char* dq = strpbrk(p, "区县");
+        const size_t off = dq ? static_cast<size_t>(dq - p) : 0;
+        if (dq && off + 3 < sizeof(out->district)) {
+            const size_t n = off + 3;
+            memcpy(out->district, p, n);
+            out->district[n] = 0;
+        } else if (!out->city[0]) {
+            strlcpy(out->city, p, sizeof(out->city));
+        }
+    }
+    if (!out->city[0] && out->region[0]) strlcpy(out->city, out->region, sizeof(out->city));
+}
+
+// myip.ipip.net: "当前 IP：183.211.189.157  来自于：中国 江苏 镇江  移动"
+// 明文 HTTP，不依赖证书包/系统时间，且国内移动宽带也不会把它判到省会（正午开机即可用）
+bool ParseGeoIpip(const char* buf, size_t len, GeoResult* out) {
+    const char* end = buf + len;
+    const char* p = strstr(buf, "IP");
+    if (p) {
+        p += 2;
+        while (p < end && !(*p >= '0' && *p <= '9')) ++p;
+        size_t n = 0;
+        while (p < end && ((*p >= '0' && *p <= '9') || *p == '.') && n + 1 < sizeof(out->ip)) {
+            out->ip[n++] = *p++;
+        }
+        out->ip[n] = 0;
+    }
+
+    const char* q = strstr(buf, "来自于");
+    if (!q) return false;
+    q += strlen("来自于");
+    const unsigned char* u = reinterpret_cast<const unsigned char*>(q);
+    const unsigned char* uend = reinterpret_cast<const unsigned char*>(end);
+    // 跳过全角“：”等非汉字分隔符，落到第一个汉字（0xE4~0xE9 开头）
+    while (u < uend && !(*u >= 0xE4 && *u <= 0xE9)) ++u;
+
+    char tmp[128] = {0};
+    size_t n = 0;
+    for (const unsigned char* r = u; r < uend && *r && *r != '\n' && *r != '\r' &&
+                                     n + 1 < sizeof(tmp); ++r) {
+        tmp[n++] = static_cast<char>(*r);
+    }
+    tmp[n] = 0;
+
+    char* tokens[6] = {nullptr};
+    int cnt = 0;
+    char* s = tmp;
+    while (*s && cnt < 6) {
+        while (*s == ' ' || *s == '\t') ++s;
+        if (!*s) break;
+        tokens[cnt++] = s;
+        while (*s && *s != ' ' && *s != '\t') ++s;
+        if (*s) *s++ = 0;
+    }
+    if (cnt < 2) return false;
+    // tokens[0]=国家（中国），tokens[1]=省，tokens[2]=市，tokens[3]=运营商
+    strlcpy(out->region, tokens[1], sizeof(out->region));
+    if (cnt >= 3) strlcpy(out->city, tokens[2], sizeof(out->city));
+    return out->region[0] != 0;
+}
+
+// opendata.baidu.com: {"status":"0","data":[{"location":"江苏省镇江市 移动",...}]}
+bool ParseGeoBaiduOpendata(const char* buf, size_t len, GeoResult* out) {
+    const char* end = buf + len;
+    char loc[96] = {0};
+    if (!JsonGetString(buf, end, "\"location\"", loc, sizeof(loc)) || !loc[0]) return false;
+    SplitCnRegion(loc, out);
+    return out->region[0] != 0 || out->city[0] != 0;
+}
+
+// 国内网络环境先走国内明文库（能分辨镇江/丹阳这种同省异市，避免被判到省会），
+// 再依次退回境外库。
 const GeoProvider kGeoProviders[] = {
     {"http://ip-api.com/json/?lang=zh-CN&fields=status,country,regionName,city,lat,lon",
      ParseGeoIpApi},
@@ -478,6 +618,29 @@ const CityPinyin kCityPinyin[] = {
     {"徐州", "XUZHOU"},
     {"扬州", "YANGZHOU"},
     {"镇江", "ZHENJIANG"},
+    // 江苏区县（镇江市域及周边），IP 库给到区县级时可显示准确拼音
+    {"丹阳", "DANYANG"},
+    {"扬中", "YANGZHONG"},
+    {"句容", "JURONG"},
+    {"金坛", "JINTAN"},
+    {"溧阳", "LIYANG"},
+    {"宜兴", "YIXING"},
+    {"江阴", "JIANGYIN"},
+    {"张家港", "ZHANGJIAGANG"},
+    {"常熟", "CHANGSHU"},
+    {"太仓", "TAICANG"},
+    {"昆山", "KUNSHAN"},
+    {"靖江", "JINGJIANG"},
+    {"泰兴", "TAIXING"},
+    {"兴化", "XINGHUA"},
+    {"如皋", "RUGAO"},
+    {"海门", "HAIMEN"},
+    {"启东", "QIDONG"},
+    {"邳州", "PIZHOU"},
+    {"新沂", "XINYI"},
+    {"东台", "DONGTAI"},
+    {"高邮", "GAOYOU"},
+    {"仪征", "YIZHENG"},
     {"泰州", "TAIZHOU"},
     {"盐城", "YANCHENG"},
     {"淮安", "HUAIAN"},
@@ -654,6 +817,13 @@ void WeatherService::LoadLocationFromNvs() {
     WeatherSnapshot s = Snapshot();
     nvs_handle_t h = 0;
     if (nvs_open(kNvsNs, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t ver = 0;
+    if (nvs_get_u8(h, "loc_ver", &ver) != ESP_OK || ver != kLocVer) {
+        nvs_close(h);
+        ESP_LOGI(kTag, "Cached location version %u != %u, will re-locate by default city",
+                 static_cast<unsigned>(ver), static_cast<unsigned>(kLocVer));
+        return;
+    }
     uint8_t valid = 0;
     float lat = 0.0f, lon = 0.0f;
     size_t sz = sizeof(float);
@@ -675,10 +845,16 @@ void WeatherService::LoadLocationFromNvs() {
             }
             if (nvs_get_str(h, "loc_name", name, &nlen) != ESP_OK) name[0] = 0;
             if (nvs_get_str(h, "loc_label", label, &llen) != ESP_OK) label[0] = 0;
+            char source[12] = {0};
+            size_t slen = sizeof(source);
+            if (nvs_get_str(h, "loc_source", source, &slen) != ESP_OK || source[0] == 0) {
+                strlcpy(source, "缓存", sizeof(source));
+            }
             s.lat = lat;
             s.lon = lon;
             s.location_valid = true;
             strlcpy(s.city, city, sizeof(s.city));
+            strlcpy(s.source, source, sizeof(s.source));
             if (name[0]) strlcpy(s.location_name, name, sizeof(s.location_name));
             if (label[0]) strlcpy(s.location_label, label, sizeof(s.location_label));
             Publish(s);
@@ -692,12 +868,14 @@ void WeatherService::LoadLocationFromNvs() {
 void WeatherService::SaveLocationToNvs(const WeatherSnapshot& s) const {
     nvs_handle_t h = 0;
     if (nvs_open(kNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "loc_ver", kLocVer);
     nvs_set_u8(h, "loc_valid", s.location_valid ? 1 : 0);
     nvs_set_blob(h, "loc_lat", &s.lat, sizeof(float));
     nvs_set_blob(h, "loc_lon", &s.lon, sizeof(float));
     nvs_set_str(h, "loc_city", s.city);
     nvs_set_str(h, "loc_name", s.location_name);
     nvs_set_str(h, "loc_label", s.location_label);
+    nvs_set_str(h, "loc_source", s.source);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -722,12 +900,10 @@ void WeatherService::Init() {
     resp_buf_ = static_cast<char*>(heap_caps_malloc(kRespCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!resp_buf_) resp_buf_ = static_cast<char*>(malloc(kRespCap));
     LoadLocationFromNvs();
-    if (xTaskCreatePinnedToCoreWithCaps(TaskEntry, "cyber_wx", 10240, this, 2,
-                                        reinterpret_cast<TaskHandle_t*>(&task_), 1,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        xTaskCreatePinnedToCore(TaskEntry, "cyber_wx", 10240, this, 2,
-                                reinterpret_cast<TaskHandle_t*>(&task_), 1);
-    }
+    // 天气任务会在 IP 定位/手动设城市时写 NVS；Flash 写入期间会关闭 cache 并校验
+    // esp_task_stack_is_sane_cache_disabled()，栈必须位于内部 RAM，不能放 PSRAM。
+    xTaskCreatePinnedToCore(TaskEntry, "cyber_wx", 10240, this, 2,
+                            reinterpret_cast<TaskHandle_t*>(&task_), 1);
     ESP_LOGI(kTag, "Weather service started (resp_buf=%s)", resp_buf_ ? "OK" : "OOM");
 }
 
@@ -740,6 +916,22 @@ void WeatherService::TaskLoop() {
     ESP_LOGI(kTag, "Task loop start, cached location valid=%d", initial.location_valid ? 1 : 0);
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+
+        const uint32_t cseq = coords_req_seq_.load();
+        if (cseq != coords_done_seq_.load()) {
+            const float lat = coords_lat_.load();
+            const float lon = coords_lon_.load();
+            char nm[40] = {0};
+            portENTER_CRITICAL(&mux_);
+            strlcpy(nm, coords_name_, sizeof(nm));
+            portEXIT_CRITICAL(&mux_);
+            const bool ok = ::WifiManager::GetInstance().IsConnected() &&
+                            ApplyCoords(lat, lon, nm);
+            if (ok) coords_ok_seq_.store(cseq);
+            coords_done_seq_.store(cseq);
+            if (ok) FetchWeather();
+            continue;
+        }
 
         const uint32_t mseq = manual_req_seq_.load();
         if (mseq != manual_done_seq_.load()) {
@@ -774,10 +966,13 @@ void WeatherService::TaskLoop() {
         if (!snap.location_valid) {
             if (last_locate_attempt_ms_ == 0 || now - last_locate_attempt_ms_ >= kRetryGuardMs) {
                 last_locate_attempt_ms_ = now;
-                ESP_LOGI(kTag, "Auto locating city by IP...");
-                if (!LocateByIP()) {
-                    ESP_LOGW(kTag, "Auto IP location failed, will retry later");
-                } else {
+                // 首次开机先用内置默认城市（丹阳）出天气：运营商 IP 库对移动宽带
+                // 只给到省会（“南京”），一上来按 IP 定位必然显示错城市。
+                ESP_LOGI(kTag, "No cached city, applying default city: %s", kDefaultCity);
+                if (ApplyDefaultCity()) {
+                    FetchWeather();
+                } else if (LocateByIP()) {
+                    // 理论上不会走到这里，留作兜底
                     FetchWeather();
                 }
             }
@@ -791,6 +986,26 @@ void WeatherService::TaskLoop() {
     }
 }
 
+bool WeatherService::ApplyDefaultCity() {
+    WeatherSnapshot s = Snapshot();
+    s.lat = kDefaultLat;
+    s.lon = kDefaultLon;
+    s.location_valid = true;
+    s.weather_valid = false;
+    s.locating = false;
+    s.last_attempt_ms = 0;
+    strlcpy(s.city, kDefaultCity, sizeof(s.city));
+    strlcpy(s.location_name, kDefaultCity, sizeof(s.location_name));
+    const CityPinyin* cp = FindCityPinyin(kDefaultCity);
+    strlcpy(s.location_label, cp ? cp->en : kDefaultCityEn, sizeof(s.location_label));
+    strlcpy(s.source, "默认", sizeof(s.source));
+    Publish(s);
+    SaveLocationToNvs(s);
+    ESP_LOGI(kTag, "Default city applied: %s (%s) %.3f, %.3f", s.location_name,
+             s.location_label, s.lat, s.lon);
+    return true;
+}
+
 bool WeatherService::LocateByIP() {
     if (!::WifiManager::GetInstance().IsConnected()) return false;
     if (!resp_buf_) return false;
@@ -802,26 +1017,60 @@ bool WeatherService::LocateByIP() {
     const uint32_t started_ms = UptimeMs();
     GeoResult geo;
     bool found = false;
-    for (const auto& provider : kGeoProviders) {
-        if (UptimeMs() - started_ms > 22000) {
-            ESP_LOGW(kTag, "Geo locate time budget exceeded");
+    size_t len = 0;
+
+    // 第一优先：myip.ipip.net（国内明文 HTTP，不依赖证书/系统时间；
+    // 中国移动宽带在境外库里常被判成“南京”，这里能正确给出“江苏 镇江”）
+    if (HttpGetText("http://myip.ipip.net", resp_buf_, kRespCap, &len, 6000) &&
+        ParseGeoIpip(resp_buf_, len, &geo)) {
+        found = true;
+        ESP_LOGI(kTag, "Geo ipip OK: %s / %s ip=%s", geo.region, geo.city, geo.ip);
+        // 第二优先：用同一个 IP 再问百度，能补到区县（“丹阳市”）时更贴近实际所在地
+        if (geo.ip[0]) {
+            char url[192];
+            snprintf(url, sizeof(url),
+                     "http://opendata.baidu.com/api.php?query=%s&resource_id=6006&oe=utf8",
+                     geo.ip);
+            size_t len2 = 0;
+            if (HttpGetText(url, resp_buf_, kRespCap, &len2, 6000)) {
+                GeoResult fine;
+                if (ParseGeoBaiduOpendata(resp_buf_, len2, &fine)) {
+                    if (fine.district[0] && !geo.district[0]) {
+                        strlcpy(geo.district, fine.district, sizeof(geo.district));
+                    }
+                    if (fine.city[0] && !geo.city[0]) strlcpy(geo.city, fine.city, sizeof(geo.city));
+                    if (fine.region[0] && !geo.region[0]) {
+                        strlcpy(geo.region, fine.region, sizeof(geo.region));
+                    }
+                    ESP_LOGI(kTag, "Geo baidu refine: %s %s %s", geo.region, geo.city,
+                             geo.district);
+                }
+            }
+        }
+    }
+
+    // 兜底：境外库
+    if (!found) {
+        for (const auto& provider : kGeoProviders) {
+            if (UptimeMs() - started_ms > 22000) {
+                ESP_LOGW(kTag, "Geo locate time budget exceeded");
+                break;
+            }
+            if (!HttpGetText(provider.url, resp_buf_, kRespCap, &len, 6500)) {
+                ESP_LOGW(kTag, "Geo provider unreachable: %s", provider.url);
+                continue;
+            }
+            GeoResult attempt;
+            if (!provider.parse(resp_buf_, len, &attempt)) {
+                ESP_LOGW(kTag, "Geo provider parse failed: %s", provider.url);
+                continue;
+            }
+            geo = attempt;
+            found = true;
+            ESP_LOGI(kTag, "Geo provider OK: %s -> %s (%.3f, %.3f)", provider.url, geo.region,
+                     geo.lat, geo.lon);
             break;
         }
-        size_t len = 0;
-        if (!HttpGetText(provider.url, resp_buf_, kRespCap, &len, 6500)) {
-            ESP_LOGW(kTag, "Geo provider unreachable: %s", provider.url);
-            continue;
-        }
-        GeoResult attempt;
-        if (!provider.parse(resp_buf_, len, &attempt)) {
-            ESP_LOGW(kTag, "Geo provider parse failed: %s", provider.url);
-            continue;
-        }
-        geo = attempt;
-        found = true;
-        ESP_LOGI(kTag, "Geo provider OK: %s -> %s (%.3f, %.3f)", provider.url, geo.region,
-                 geo.lat, geo.lon);
-        break;
     }
 
     if (!found) {
@@ -834,22 +1083,45 @@ bool WeatherService::LocateByIP() {
 
     const ProvinceMap* prov = FindProvince(geo.region);
     if (!GeoCoordsValid(geo.lat, geo.lon)) {
-        if (!prov) {
+        // ipip.net 只给省市名不给经纬度：先用地理编码把城市中心算出来
+        GeoPlace city_place;
+        const char* q = geo.city[0] ? geo.city : geo.region;
+        if (q[0] && GeocodePlace(q, &city_place) && GeoCoordsValid(city_place.lat, city_place.lon)) {
+            geo.lat = city_place.lat;
+            geo.lon = city_place.lon;
+            ESP_LOGI(kTag, "Geo coords from geocode: %s (%.4f, %.4f)", q, geo.lat, geo.lon);
+        } else if (prov) {
+            // 兜底：省会坐标
+            geo.lat = prov->lat;
+            geo.lon = prov->lon;
+            ESP_LOGI(kTag, "Geo coords missing, fallback to province center: %s", prov->en);
+        } else {
             ESP_LOGW(kTag, "Geo coords invalid and region unknown: %s", geo.region);
             s.locating = false;
             Publish(s);
             last_locate_attempt_ms_ = UptimeMs();
             return false;
         }
-        // 部分 IP 库/网络只返回省市名而没有经纬度，用省会坐标兜底
-        geo.lat = prov->lat;
-        geo.lon = prov->lon;
-        ESP_LOGI(kTag, "Geo coords missing, fallback to province center: %s", prov->en);
     }
 
-    // 城市级展示名：中文为“省+市”（如“江苏镇江市”），英文结果用空格分隔
+    // 区县级（如“丹阳市”）比市级更贴近实际所在地：用地理编码把坐标精确到区县中心，
+    // 否则 IP 库给的常是运营商出口所在城市中心（几十公里偏差，正是“位置不对”的来源）。
+    bool refined = false;
+    GeoPlace place;
+    if (geo.district[0] && strcmp(geo.district, geo.city) != 0 &&
+        GeocodePlace(geo.district, &place)) {
+        geo.lat = place.lat;
+        geo.lon = place.lon;
+        refined = true;
+        ESP_LOGI(kTag, "Refined to district: %s (%.4f, %.4f)", geo.district, geo.lat, geo.lon);
+    }
+
+    // 城市级展示名：中文为“省+市”（如“江苏镇江市”），精确到区县时为“市+区县”
     char display[40] = {0};
-    if (geo.city[0] && geo.region[0] && strstr(geo.region, geo.city) == nullptr &&
+    if (refined) {
+        // 限长避免 -Werror=format-truncation：市名+区县名各取前 10 字节（约 3 个汉字）
+        snprintf(display, sizeof(display), "%.10s%.10s", geo.city, geo.district);
+    } else if (geo.city[0] && geo.region[0] && strstr(geo.region, geo.city) == nullptr &&
         strstr(geo.city, geo.region) == nullptr) {
         bool region_ascii = true;
         for (const char* p = geo.region; *p; ++p) {
@@ -865,9 +1137,24 @@ bool WeatherService::LocateByIP() {
         strlcpy(display, geo.region, sizeof(display));
     }
 
-    // 时钟屏英文城市名：再查一次英文 locale，失败回退省份英文名
+    // 时钟屏英文城市名：先查内置拼音表（精确到区县），再查英文 locale，最后回退省份
     char en_label[48] = {0};
-    if (!FetchEnglishLabel(resp_buf_, kRespCap, en_label, sizeof(en_label))) {
+    const CityPinyin* cp = nullptr;
+    if (geo.district[0]) {
+        char base[48];
+        strlcpy(base, geo.district, sizeof(base));
+        StripCitySuffix(base);
+        cp = FindCityPinyin(base);
+    }
+    if (!cp && geo.city[0]) {
+        char base[48];
+        strlcpy(base, geo.city, sizeof(base));
+        StripCitySuffix(base);
+        cp = FindCityPinyin(base);
+    }
+    if (cp) {
+        strlcpy(en_label, cp->en, sizeof(en_label));
+    } else if (!FetchEnglishLabel(resp_buf_, kRespCap, en_label, sizeof(en_label))) {
         strlcpy(en_label, prov ? prov->en : ProvinceLabelFromRegion(geo.region),
                 sizeof(en_label));
     }
@@ -877,6 +1164,7 @@ bool WeatherService::LocateByIP() {
     strlcpy(s.city, geo.city[0] ? geo.city : display, sizeof(s.city));
     strlcpy(s.location_name, display, sizeof(s.location_name));
     strlcpy(s.location_label, en_label, sizeof(s.location_label));
+    strlcpy(s.source, "IP", sizeof(s.source));
     s.location_valid = true;
     s.weather_valid = false;
     s.locating = false;
@@ -887,17 +1175,9 @@ bool WeatherService::LocateByIP() {
     return true;
 }
 
-bool WeatherService::ResolveCity(const char* query) {
-    if (!query || !query[0] || !resp_buf_) return false;
-
-    WeatherSnapshot s = Snapshot();
-    s.locating = true;
-    Publish(s);
-    auto fail = [&s, this]() {
-        s.locating = false;
-        Publish(s);
-        return false;
-    };
+// Open-Meteo 地理编码：城市名/区县名 → 经纬度（只做网络与解析，不改动当前状态）
+bool WeatherService::GeocodePlace(const char* query, GeoPlace* out) {
+    if (!query || !query[0] || !out || !resp_buf_) return false;
 
     // URL 编码（UTF-8 原字节）
     char enc[3 * 64 + 1];
@@ -913,47 +1193,102 @@ bool WeatherService::ResolveCity(const char* query) {
         }
     }
     enc[eo] = 0;
-    if (eo == 0) return fail();
+    if (eo == 0) return false;
 
     char url[320];
-    snprintf(url, sizeof(url),
-             "http://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=zh&format=json",
-             enc);
     size_t len = 0;
+    // 取多条候选：国内重名地名很多（福建也有“丹阳”），必须按省份挑正确的那条
+    snprintf(url, sizeof(url),
+             "http://geocoding-api.open-meteo.com/v1/search?name=%s&count=6&language=zh&format=json",
+             enc);
     if (!HttpGetText(url, resp_buf_, kRespCap, &len, 8000)) {
         snprintf(url, sizeof(url),
-                 "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=zh&format=json",
+                 "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=6&language=zh&format=json",
                  enc);
         if (!HttpGetText(url, resp_buf_, kRespCap, &len, 9000)) {
             ESP_LOGW(kTag, "Geocode failed for %s", query);
-            return fail();
+            return false;
         }
     }
 
     const char* end = resp_buf_ + len;
     const char* results = FindKey(resp_buf_, end, "\"results\"");
-    const char* obj = results ? SkipWs(results) : nullptr;
-    if (!obj || *obj != '[') {
+    const char* arr = results ? SkipWs(results) : nullptr;
+    if (!arr || *arr != '[') {
         ESP_LOGW(kTag, "City not found: %s", query);
-        return fail();
+        return false;
     }
-    obj = SkipWs(obj + 1);
-    if (*obj != '{') return fail();
-    const char* obj_end = ObjectEnd(obj, end);
-    if (!obj_end) return fail();
 
-    float lat = 0.0f, lon = 0.0f;
+    // 命中内置江苏区县表时优先江苏结果（例如“丹阳”应取镇江丹阳，而不是福建福州的丹阳镇）
+    char base[48];
+    strlcpy(base, query, sizeof(base));
+    StripCitySuffix(base);
+    const bool want_jiangsu = FindCityPinyin(base) != nullptr;
+
+    GeoPlace first;
+    bool have_first = false;
+    const char* p = SkipWs(arr + 1);
+    while (p && p < end && *p == '{') {
+        const char* obj_end = ObjectEnd(p, end);
+        if (!obj_end) break;
+        GeoPlace cand;
+        if (JsonGetNumber(p, obj_end, "\"latitude\"", &cand.lat) &&
+            JsonGetNumber(p, obj_end, "\"longitude\"", &cand.lon) &&
+            GeoCoordsValid(cand.lat, cand.lon) &&
+            JsonGetString(p, obj_end, "\"name\"", cand.name, sizeof(cand.name)) &&
+            cand.name[0] != 0) {
+            JsonGetString(p, obj_end, "\"admin1\"", cand.admin1, sizeof(cand.admin1));
+            JsonGetString(p, obj_end, "\"admin2\"", cand.admin2, sizeof(cand.admin2));
+            if (!have_first) {
+                first = cand;
+                have_first = true;
+            }
+            if (want_jiangsu && strstr(cand.admin1, "江苏") != nullptr) {
+                *out = cand;
+                ESP_LOGI(kTag, "Geocode %s -> %s %s (%.4f, %.4f)", query, cand.admin1,
+                         cand.name, cand.lat, cand.lon);
+                return true;
+            }
+        }
+        p = SkipWs(obj_end);
+        if (*p == ',') p = SkipWs(p + 1);
+    }
+
+    if (have_first) {
+        *out = first;
+        ESP_LOGI(kTag, "Geocode %s -> %s %s (%.4f, %.4f)", query, first.admin1, first.name,
+                 first.lat, first.lon);
+        return true;
+    }
+
+    ESP_LOGW(kTag, "Geocode parse failed: %s", query);
+    return false;
+}
+
+bool WeatherService::ResolveCity(const char* query) {
+    if (!query || !query[0] || !resp_buf_) return false;
+
+    WeatherSnapshot s = Snapshot();
+    s.locating = true;
+    Publish(s);
+    auto fail = [&s, this]() {
+        s.locating = false;
+        Publish(s);
+        return false;
+    };
+
+    // 城市名/区县名 → 经纬度（网络 + 解析）
+    GeoPlace place;
+    if (!GeocodePlace(query, &place)) return fail();
+
+    float lat = place.lat;
+    float lon = place.lon;
     char name[48] = {0};
     char admin1[48] = {0};
     char admin2[48] = {0};
-    if (!JsonGetNumber(obj, obj_end, "\"latitude\"", &lat) ||
-        !JsonGetNumber(obj, obj_end, "\"longitude\"", &lon) || !GeoCoordsValid(lat, lon) ||
-        !JsonGetString(obj, obj_end, "\"name\"", name, sizeof(name)) || name[0] == 0) {
-        ESP_LOGW(kTag, "Geocode parse failed: %s", query);
-        return fail();
-    }
-    JsonGetString(obj, obj_end, "\"admin1\"", admin1, sizeof(admin1));
-    JsonGetString(obj, obj_end, "\"admin2\"", admin2, sizeof(admin2));
+    strlcpy(name, place.name, sizeof(name));
+    strlcpy(admin1, place.admin1, sizeof(admin1));
+    strlcpy(admin2, place.admin2, sizeof(admin2));
 
     // 展示名优先用更完整的市级名称（如“镇江市”）
     char display[40] = {0};
@@ -1001,6 +1336,7 @@ bool WeatherService::ResolveCity(const char* query) {
     strlcpy(s.city, display, sizeof(s.city));
     strlcpy(s.location_name, display, sizeof(s.location_name));
     strlcpy(s.location_label, label, sizeof(s.location_label));
+    strlcpy(s.source, "城市", sizeof(s.source));
     s.location_valid = true;
     s.weather_valid = false;
     s.last_ok_ms = 0;
@@ -1012,9 +1348,84 @@ bool WeatherService::ResolveCity(const char* query) {
     return true;
 }
 
+// 直接按经纬度设定位置：网页“精确坐标”入口，用来把 IP 定位偏掉的天气纠正回来
+bool WeatherService::ApplyCoords(float lat, float lon, const char* name) {
+    if (!GeoCoordsValid(lat, lon)) return false;
+
+    WeatherSnapshot s = Snapshot();
+    s.locating = true;
+    Publish(s);
+
+    char display[40] = {0};
+    if (name && name[0]) {
+        strlcpy(display, name, sizeof(display));
+    } else {
+        snprintf(display, sizeof(display), "%.2f, %.2f", lat, lon);
+    }
+
+    char label[24] = {0};
+    bool ascii = true;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(display); *p; ++p) {
+        if (*p >= 0x80) {
+            ascii = false;
+            break;
+        }
+    }
+    if (ascii) {
+        strlcpy(label, display, sizeof(label));
+        ToUpperAscii(label);
+    } else {
+        char base[48];
+        strlcpy(base, display, sizeof(base));
+        StripCitySuffix(base);
+        const CityPinyin* cp = FindCityPinyin(base);
+        if (cp) {
+            strlcpy(label, cp->en, sizeof(label));
+        } else {
+            strlcpy(label, "CUSTOM", sizeof(label));
+        }
+    }
+
+    s.lat = lat;
+    s.lon = lon;
+    strlcpy(s.city, display, sizeof(s.city));
+    strlcpy(s.location_name, display, sizeof(s.location_name));
+    strlcpy(s.location_label, label, sizeof(s.location_label));
+    strlcpy(s.source, "坐标", sizeof(s.source));
+    s.location_valid = true;
+    s.weather_valid = false;
+    s.last_ok_ms = 0;
+    s.last_attempt_ms = 0;
+    s.locating = false;
+    Publish(s);
+    SaveLocationToNvs(s);
+    ESP_LOGI(kTag, "Manual coords: %s (%s) %.4f, %.4f", display, label, lat, lon);
+    return true;
+}
+
+bool WeatherService::SetCoordsAndWait(float lat, float lon, const char* name,
+                                      uint32_t timeout_ms) {
+    if (!GeoCoordsValid(lat, lon)) return false;
+    if (!::WifiManager::GetInstance().IsConnected()) return false;
+    portENTER_CRITICAL(&mux_);
+    strlcpy(coords_name_, name ? name : "", sizeof(coords_name_));
+    portEXIT_CRITICAL(&mux_);
+    coords_lat_.store(lat);
+    coords_lon_.store(lon);
+    const uint32_t seq = coords_req_seq_.fetch_add(1) + 1;
+    if (task_) xTaskNotifyGive(static_cast<TaskHandle_t>(task_));
+    const uint32_t start = UptimeMs();
+    while (coords_done_seq_.load() < seq) {
+        if (UptimeMs() - start >= timeout_ms) return false;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return coords_ok_seq_.load() == seq;
+}
+
 bool WeatherService::SetCityAndWait(const char* city, uint32_t timeout_ms) {
     if (!city || !city[0]) return false;
     if (!::WifiManager::GetInstance().IsConnected()) return false;
+
     portENTER_CRITICAL(&mux_);
     strlcpy(manual_city_, city, sizeof(manual_city_));
     portEXIT_CRITICAL(&mux_);

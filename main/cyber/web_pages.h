@@ -63,6 +63,15 @@ h1 span{color:var(--pink);text-shadow:0 0 20px rgba(255,106,213,.4)}
 .cityrow input{flex:1;min-width:0;margin:0}
 .cityrow button{flex:none;border:1px solid rgba(125,255,178,.3);border-radius:14px;padding:0 16px;background:rgba(125,255,178,.07);color:#dcffe9;font:inherit;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
 .cityrow button:active{transform:scale(.985)}
+.chiprow{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+.chip{flex:none;border:1px solid rgba(103,232,255,.24);border-radius:999px;padding:8px 13px;background:rgba(103,232,255,.05);color:#c9f7ff;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;transition:.2s}
+.chip:hover{border-color:rgba(103,232,255,.5)}
+.chip:active{transform:scale(.96)}
+.ctrlrow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-top:10px}
+.ctrl{border:1px solid rgba(255,106,213,.3);border-radius:15px;padding:13px 4px;background:rgba(255,106,213,.07);color:#ffe1fb;font:inherit;font-size:15px;font-weight:700;cursor:pointer;transition:.2s;white-space:nowrap}
+.ctrl:hover{border-color:rgba(255,106,213,.6)}
+.ctrl:active{transform:scale(.97)}
+.ctrl.wide{grid-column:span 2}
 .seg3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .mnow{border:1px solid rgba(103,232,255,.18);border-radius:16px;padding:12px 14px;background:rgba(103,232,255,.04);margin-bottom:10px}
 .mnow b{display:block;font-size:16px;color:#eaffff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -133,25 +142,41 @@ input[type=text],input[type=url]{width:100%;border:1px solid rgba(105,213,255,.2
   </div>
 
   <div class="card" id="weatherCard">
-    <div class="tk"><span>天气</span><b id="wState">--</b></div>
+    <div class="tk"><span>天气与定位</span><b id="wState">--</b></div>
     <div class="wgrid">
       <div class="wcell"><span>温度</span><b id="wTemp">--</b></div>
       <div class="wcell"><span>湿度</span><b id="wHum">--</b></div>
       <div class="wcell"><span>天气</span><b id="wText">--</b></div>
       <div class="wcell"><span>高 / 低</span><b id="wHiLo">--</b></div>
     </div>
-    <div class="tk" style="margin-top:14px"><span>天气定位</span><b id="locName">--</b></div>
+    <div class="kv" style="margin-top:10px"><span>当前位置</span><b id="locName">--</b></div>
+    <div class="kv"><span>定位来源</span><b id="locSource">--</b></div>
+    <div class="kv"><span>经纬度</span><b id="locCoord">--</b></div>
+    <button class="provincebtn" onclick="relocate()">按 IP 重新定位</button>
+    <div class="chiprow" id="cityChips"></div>
     <div class="cityrow">
-      <input id="cityInp" type="text" maxlength="40" placeholder="输入城市，如 镇江 / Zhenjiang">
+      <input id="cityInp" type="text" maxlength="40" placeholder="输入城市/区县，如 丹阳 / 镇江 / Zhenjiang">
       <button id="cityBtn" onclick="setCity()">设置城市</button>
     </div>
-    <button class="provincebtn" onclick="setProvince()">按 IP 自动定位到城市</button>
-    <p class="hint">NTP / 服务器时间自动对时；默认按公网 IP 定位到城市，也可手动输入城市名（中文或拼音/英文）。时钟屏显示城市大写拼音/英文名。</p>
+    <div class="cityrow">
+      <input id="latInp" type="text" maxlength="12" inputmode="decimal" placeholder="纬度 32.05">
+      <input id="lonInp" type="text" maxlength="12" inputmode="decimal" placeholder="经度 119.60">
+    </div>
+    <div class="cityrow">
+      <input id="coordName" type="text" maxlength="20" placeholder="名称（可选，如 丹阳）">
+      <button onclick="setCoords()">按坐标定位</button>
+    </div>
+    <p class="hint">IP 定位只到运营商出口，常被判到省会；对不上就点上面的城市，或直接填经纬度（手机地图长按可复制）。</p>
   </div>
 
   <div class="card" id="mediaCard">
     <div class="tk"><span>音乐 · 电台</span><b id="mediaState">已停止</b></div>
     <div class="mnow"><b id="mediaTitle">--</b><small id="mediaSub">唤醒小智时会自动停止播放</small></div>
+    <div class="ctrlrow">
+      <button class="ctrl" onclick="mediaStep(-1)">⏮</button>
+      <button class="ctrl wide" id="mPlay" onclick="mediaToggle()">▶ 播放</button>
+      <button class="ctrl" onclick="mediaStep(1)">⏭</button>
+    </div>
     <div class="seg">
       <button id="mk0" class="segbtn on" onclick="setMediaKind(0)">电台</button>
       <button id="mk1" class="segbtn" onclick="setMediaKind(1)">音乐</button>
@@ -236,9 +261,44 @@ async function feed(){
 async function setMode(m){
   try{const r=await fetch('/api/mode?m='+m,{cache:'no-store'});const j=await r.json();if(!r.ok)throw 0;toast('已切换到 '+j.mode);refresh()}catch(e){toast('切换失败')}
 }
-async function setProvince(){
-  toast('正在按 IP 定位城市…');
-  try{const r=await fetch('/api/location?mode=auto',{cache:'no-store'});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('定位：'+j.name);refresh()}catch(e){toast('IP 定位失败，保留当前地点');refresh()}
+async function relocate(){
+  toast('正在按 IP 重新定位…');
+  try{
+    const r=await fetch('/api/location?mode=auto',{cache:'no-store'});const j=await r.json();
+    if(!r.ok||!j.ok)throw 0;
+    toast('定位：'+j.name);refresh();
+  }catch(e){toast('IP 定位失败，保留当前地点');refresh()}
+}
+// 常用城市快捷按钮：IP 定位不准时可一键切过去
+const QUICK_CITIES=['丹阳','镇江','常州','南京','苏州','无锡','扬州','上海','杭州','北京'];
+async function setCityName(name){
+  $('cityInp').value=name;
+  await setCity();
+}
+async function setCoords(){
+  const la=parseFloat($('latInp').value),lo=parseFloat($('lonInp').value);
+  if(!isFinite(la)||!isFinite(lo)||Math.abs(la)>90||Math.abs(lo)>180){toast('请填合法经纬度，如 32.05 / 119.60');return}
+  const nm=$('coordName').value.trim();
+  toast('正在按坐标设定位置…');
+  try{
+    const r=await fetch('/api/location?mode=coords&lat='+la+'&lon='+lo+'&name='+encodeURIComponent(nm),{cache:'no-store'});
+    const j=await r.json();if(!r.ok||!j.ok)throw 0;
+    toast('位置已设为：'+j.name+'，正在更新天气');refresh();
+  }catch(e){toast('坐标设置失败（检查网络或数值）');refresh()}
+}
+async function mediaToggle(){
+  try{
+    const r=await fetch('/api/media?action=toggle',{cache:'no-store'});const j=await r.json();
+    if(!r.ok||!j.ok)throw 0;
+    toast(j.playing?'开始播放':'已停止播放');refresh();
+  }catch(e){toast('操作失败');refresh()}
+}
+async function mediaStep(d){
+  try{
+    const r=await fetch('/api/media?action='+(d>0?'next':'prev'),{cache:'no-store'});
+    const j=await r.json();if(!r.ok||!j.ok)throw 0;
+    refresh();
+  }catch(e){toast(d>0?'没有下一台':'没有上一台');refresh()}
 }
 async function setCity(){
   const q=$('cityInp').value.trim();
@@ -283,7 +343,7 @@ async function setVolume(v){
   try{const r=await post('/api/xiaozhi/volume',{v:v});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('音量已设为 '+j.volume);$('volLabel').textContent='音量 '+j.volume}catch(e){toast('设置音量失败')}
 }
 async function setBrightness(v){
-  try{const r=await post('/api/xiaozhi/brightness',{v:v});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('亮度已设为 '+j.brightness);$('volLabel').textContent='音量 '+j.volume}catch(e){toast('设置亮度失败')}
+  try{const r=await post('/api/xiaozhi/brightness',{v:v});const j=await r.json();if(!r.ok||!j.ok)throw 0;toast('亮度已设为 '+j.brightness)}catch(e){toast('设置亮度失败')}
 }
 async function saveOta(){
   const url=$('otaUrl').value.trim();
@@ -350,7 +410,7 @@ async function refresh(){
     $('m1').classList.toggle('on',tk.mode===1);
     $('m2').classList.toggle('on',tk.mode===2);
     $('feedBtn').style.display=tk.mode===0?'block':'none';
-    $('weatherCard').style.display=tk.mode===1?'block':'none';
+    $('weatherCard').style.display='block';
     const md=j.media||{};
     mediaCur={kind:md.kind===1?0:(md.kind===2?1:-1),index:md.index};
     const mstate=md.stateName||'stopped';
@@ -358,6 +418,7 @@ async function refresh(){
     $('mediaState').textContent=playing?'播放中':(mstate==='connecting'?'连接中…':(mstate==='buffering'?'缓冲中…':(mstate==='error'?'播放失败':'已停止')));
     $('mediaTitle').textContent=md.title||'--';
     $('mediaSub').textContent=(md.subtitle||'')+(md.subtitle?' · ':'')+mstate;
+    $('mPlay').textContent=(md.active&&mstate!=='error')?'⏸ 停止':'▶ 播放';
     if(mediaCatalogLoaded)renderMediaList();
     if(!mediaCatalogLoaded){loadMediaList()}
     $('volLabel').textContent='音量 '+xz.volume;
@@ -370,6 +431,9 @@ async function refresh(){
     $('verText').textContent=xz.version||'--';
     $('memText').textContent=Math.round((j.heap||0)/1024)+' KB 内部 · '+Math.round((j.psram||0)/1024)+' KB PSRAM';
     $('locName').textContent=wx.locName||'未设置';
+    $('locSource').textContent=wx.source||'--';
+    $('locCoord').textContent=(wx.lat!==undefined&&wx.lon!==undefined)
+      ? (Number(wx.lat).toFixed(3)+', '+Number(wx.lon).toFixed(3)) : '--';
     if(wx.weatherValid){
       $('wTemp').textContent=Math.round(wx.temp)+'°C';
       $('wHum').textContent=Math.round(wx.hum)+'%';
@@ -395,6 +459,15 @@ $('briRange').addEventListener('pointerup',()=>setTimeout(()=>briDragging=false,
 $('briRange').addEventListener('touchend',()=>setTimeout(()=>briDragging=false,600));
 $('otaUrl').addEventListener('input',()=>{otaDirty=true});
 $('cityInp').addEventListener('keydown',e=>{if(e.key==='Enter')setCity()});
+(function initCityChips(){
+  const box=$('cityChips');
+  if(!box)return;
+  QUICK_CITIES.forEach(c=>{
+    const b=document.createElement('button');
+    b.className='chip';b.textContent=c;b.onclick=()=>setCityName(c);
+    box.appendChild(b);
+  });
+})();
 setInterval(refresh,2000);
 refresh();
 function previewTick(){refreshPreview().finally(()=>setTimeout(previewTick,500))}

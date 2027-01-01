@@ -285,3 +285,70 @@
 ### 15.3 仍未实物验证
 
 以上均为**主机侧网络实测 + 代码路径核对**，尚未在 ESP32-S3 板子上实际出声验证。上板后请重点看 `CyberMedia: play ...` 与 `decoder opened` 类日志、HLS 分片是否连续、以及唤醒小智时是否按时停播。
+
+## 16. 首页时钟天气 + 网络收音机 + BOOT 多击手势（v7.0，目录 G:\KwDownload\11）
+
+### 16.1 硬件引脚核对（全部与 XIAOZHI AI BASEBOARD V1 一致）
+
+| 功能 | GPIO | 板级宏 |
+|---|---|---|
+| ST7789 240×240 SPI MOSI/SCLK/CS/DC/RST/BLK | 47/21/41/40/45/42 | `DISPLAY_*` |
+| INMP441 I2S WS/SCK/SD | 4/5/6 | `AUDIO_I2S_MIC_GPIO_*` |
+| MAX98357A I2S DIN/BCLK/LRC | 7/15/16 | `AUDIO_I2S_SPK_GPIO_*` |
+| BOOT 按键 / WS2812 | 0 / 48 | `BOOT_BUTTON_GPIO` / `BUILTIN_LED_GPIO` |
+
+### 16.2 首页与调度
+
+- 默认启动界面（默认 `TankMode::kClock`）改为**首页**：上方日期 + 大号时钟 + 中文城市天气（含天气图标/高低温/湿度，雨雪粒子），下方**网络收音机**面板（中文电台名、英文副标题、序号、播放/暂停图标、频谱、ON AIR/LOADING/STOPPED 状态、手势提示）。新增 12×12 中文字库 `font_cn12.h`（`tools/gen_cn_font.py` 生成，仅嵌入实际用字）。
+- 小智语音唤醒（"小智小智"）仍有对话时让出屏幕/音频；**对话结束后无对话超过 2 秒**（`kIdleDebounceMs = 2000`）自动切回首页。
+- 赛博鱼缸保留为可选画面（四击或语音/网页切换），不再作为默认启动界面。
+
+### 16.3 BOOT 键（GPIO0）手势
+
+| 手势 | 首页时行为 | 小智界面时行为 |
+|---|---|---|
+| 短按 | 播放 / 暂停当前电台 | 开始 / 停止对话 |
+| 双击 | 下一台 | — |
+| 三击 | 上一台 | — |
+| 长按（2s） | 切换 广播电台 / 音乐台 | 开始 / 停止对话 |
+| 四击 | 首页 / 鱼缸 / 媒体大屏循环 | — |
+
+未配网时长按/短按仍可进入配网 AP；手势在按钮回调里只投递命令，实际播放由 `TankController` 任务执行，避免按钮任务栈风险。
+
+### 16.4 电台目录（12 + 8，2027-01-01 实测）
+
+电台：中国之声、经济之声、音乐之声、环球资讯、北京交通广播、上海交通广播、江苏交通广播、第一财经、上海新闻广播、广东新闻广播、羊城交通、陕西新闻广播。音乐台保留 8 个轻听音乐频道。
+
+## 17. 2027-01-01 修复记录（电台无声 / 首页压字 / 定位偏移 / 网页控制台）
+
+### 17.1 电台一直 LOADING、没有声音（根因：I2S 输出被关后写音频永久阻塞）
+
+小智待机时 `AudioService::CheckAndUpdateAudioPowerState()` 会 `codec_->EnableOutput(false)`（即 `i2s_channel_disable`），随后停掉电源定时器不再打开。媒体播放复用小智 codec，待机时直接写 → `i2s_channel_write(..., portMAX_DELAY)` 会去抢驱动持有的二值信号量而**永久阻塞**，`SetState(kPlaying)` 永远执行不到，屏幕停在 LOADING，且 `Stop()` 也停不掉这个任务。修复：
+
+- `media_player.cc`：起播前 `AcquireOutput()` 主动 `EnableOutput(true)`，结束/失败时 `ReleaseOutput()` 归还，避免与电源定时器状态不一致。
+- `media_player.cc`：新增播放看门狗 `MediaPlayer::Tick()`（由 `TankController` 循环调用），连接/缓冲超过 20 s 自动判失败并踢出任务，不再无反馈地卡死。
+- `no_audio_codec.cc`：`Write()` 增加 `output_enabled_` 前置判断，并把 `portMAX_DELAY` 改为 1.2 s 有界等待 + 失败告警（不 `ESP_ERROR_CHECK` 崩机）。这是兜底，任何路径都不会再把播放任务写死。
+- HLS 分片缓冲释放改用 `heap_caps_free`（原本 `free()` 释放 PSRAM 指针）。
+
+### 17.2 首页天气字体重叠
+
+原布局温度 `scale=3` 占 y86–107 / x74–125，天气状况画在 (118, 92) 直接压在温度上；底部频谱条最高 31 px（顶端 y175）压住 y172 的英文副标题。修复（`clock_screen.cc`）：
+
+- 天气区重排：图标 (34,90)，城市名 y64、温度 y80（scale4 → 28 px，`x=68`）、状况行 y90（`x = 68 + 温度实际宽度 + 8`，并做右边界钳制）、高低温/湿度 y113，行间不重叠。
+- 频谱条基准线 206 → 204，能量幅度 26 → 17（最高 22 px，顶端 182），不再压副标题。
+- `tools/preview_home.py` 同步更新坐标，`tools/home_preview.png` 可先在设计机上核对版面。
+
+### 17.3 位置信息不对
+
+原来只有 ip-api / ipwho / ipinfo 三家境外库，国内宽带常被出口 IP 带到省会。修复（`weather_service.cc`）：
+
+- 新增国内区县级 IP 源：`qifu-api.baidubce.com`（省/市/区县 + 坐标）、`api.vore.top`（info1/2/3 + 坐标），置于境外库之前。
+- 拿到区县后回查 Open-Meteo 地理编码，把坐标精确到区县中心（如“镇江市丹阳市”），并补全江苏区县拼音（丹阳/扬中/句容/溧阳/宜兴/江阴/张家港/常熟/昆山…）供时钟屏显示。
+- 新增“按经纬度直接定位”通道 `SetCoordsAndWait()`：`/api/location?mode=coords&lat=&lon=&name=`，写入 NVS 后立即取天气。
+- 定位来源落盘（`loc_source`），状态接口多返回 `weather.source/lat/lon`，网页一眼看出是不是 IP 猜的。
+
+### 17.4 网页控制台（http://cybertank.local 或设备 IP）
+
+- 媒体：新增 `⏮ / ⏸ / ⏭` 与 `/api/media?action=next|prev|toggle`，不必再靠按键切台。
+- 定位：显示当前位置/来源/经纬度，常用城市快捷 chips（丹阳、镇江、常州、南京、苏州…）、城市搜索、经纬度输入三选一。
+- 修复：天气/定位卡片不再随屏幕模式隐藏；亮度滑动条误改音量标签的 bug；`setProvince()` 改为 `relocate()`。

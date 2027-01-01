@@ -110,7 +110,7 @@ void RegisterOnce() {
 
     // 3) 切换显示界面
     mcp.AddTool("self.switch_view",
-                "切换屏幕显示界面。view 可选：fish（热带鱼缸）、clock（时间天气）、media（音乐电台）。",
+                "切换屏幕显示界面。view 可选：clock（首页时钟天气收音机）、fish（热带鱼缸）、media（音乐电台）。",
                 PropertyList({
                     Property("view", kPropertyTypeString).SetMaxLength(16),
                 }),
@@ -154,7 +154,7 @@ void RegisterOnce() {
 
     // 5) 播放电台
     mcp.AddTool("self.play_radio",
-                "播放网络电台。station 填电台名称或序号（如 中国之声、经济之声、1、凤凰资讯）；留空则返回可播放的电台列表。",
+                "播放网络电台。station 填电台名称或序号（如 中国之声、经济之声、音乐之声、北京交通广播、1）；留空则返回可播放的电台列表。",
                 PropertyList({
                     Property("station", kPropertyTypeString, std::string("")).SetMaxLength(40),
                 }),

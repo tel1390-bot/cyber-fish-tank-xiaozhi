@@ -1,0 +1,1 @@
+NO_ESP_PORT: no ESP32/USB-serial port detected

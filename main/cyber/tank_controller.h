@@ -10,9 +10,18 @@
 namespace cyber {
 
 enum class TankMode : uint8_t {
-    kFish = 0,   // 热带鱼缸
-    kClock = 1,  // 时间天气
-    kMedia = 2,  // 音乐 / 电台
+    kFish = 0,   // 热带鱼缸（可选画面）
+    kClock = 1,  // 首页：时钟 + 日期 + 天气 + 下方网络收音机（默认启动界面）
+    kMedia = 2,  // 音乐 / 电台大屏
+};
+
+enum class RadioCmd : uint8_t {
+    kNone = 0,
+    kToggle,     // 播放 / 暂停
+    kNext,       // 下一台
+    kPrev,       // 上一台
+    kBand,       // 切换 电台 / 音乐台
+    kCycleView,  // 循环画面（首页 / 鱼缸 / 媒体大屏）
 };
 
 // 赛博鱼缸 + 小智显示调度：
@@ -32,6 +41,7 @@ public:
     // 线程安全接口（网页 / 按键）
     void RequestMode(TankMode mode);
     void ToggleMode();
+    void RequestRadio(RadioCmd cmd);
     void RequestFeed();
     int RequestFeedAndWait(uint32_t timeout_ms);
     // 网页“重新配网”：延迟停止网页服务并进入小智配网 AP 模式
@@ -47,14 +57,17 @@ private:
     static void TaskEntry(void* arg);
     void TaskLoop();
     void ProcessCommands();
+    void ProcessRadioCommand();
     void RenderFrame(int64_t now_ms);
+    void UpdateLed(int64_t now_ms);
     gfx::ClockWeather BuildClockWeather() const;
     void StartWebServicesIfNeeded();
     void PublishPreviewIfDue(int64_t now_ms);
 
     TankDisplay* display_ = nullptr;
-    std::atomic<uint8_t> mode_{static_cast<uint8_t>(TankMode::kFish)};
+    std::atomic<uint8_t> mode_{static_cast<uint8_t>(TankMode::kClock)};
     std::atomic<uint8_t> pending_mode_{0xFF};
+    std::atomic<uint8_t> radio_cmd_{0};
     std::atomic<bool> tank_shown_{false};
     std::atomic<uint32_t> feed_req_seq_{0};
     std::atomic<uint32_t> feed_done_seq_{0};
@@ -79,6 +92,9 @@ private:
     bool weather_started_ = false;
     bool sntp_started_ = false;
     bool mdns_started_ = false;
+    // 板载 WS2812：0=交给设备状态机，1=音乐律动，2=整点/半点彩灯
+    uint8_t led_mode_ = 0;
+    int64_t led_last_ms_ = 0;
 };
 
 }  // namespace cyber

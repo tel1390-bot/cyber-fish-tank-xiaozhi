@@ -156,6 +156,9 @@ public:
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+    // 媒体播放器（电台/音乐）绕过 AudioService 直接写 I2S 时调用：
+    // active=true 期间电源定时器不会关闭扬声器输出，避免每秒一次断音
+    void SetExternalOutputActive(bool active);
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
@@ -222,6 +225,7 @@ private:
     std::atomic<bool> audio_input_need_warmup_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
+    std::atomic<bool> external_output_active_{false};
     std::chrono::steady_clock::time_point last_input_time_;
     std::chrono::steady_clock::time_point last_output_time_;
 

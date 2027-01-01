@@ -264,6 +264,12 @@ bool NoAudioCodec::IsOutputDrained() const {
 
 int NoAudioCodec::Write(const int16_t* data, int samples) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
+    // 输出未使能时 i2s_channel_write 会去抢驱动持有的二值信号量；若超时参数是
+    // portMAX_DELAY 就会永久阻塞（在线电台因此在待机时常驻 LOADING 且无声）。
+    // 这里直接丢弃这一帧，让上层自行决定是否重新使能输出。
+    if (!output_enabled_) {
+        return 0;
+    }
     std::vector<int32_t> buffer(samples);
 
     // output_volume_: 0-100
@@ -280,8 +286,17 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
         }
     }
 
-    size_t bytes_written;
-    ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t), &bytes_written, portMAX_DELAY));
+    size_t bytes_written = 0;
+    // 有界等待：正常一帧几十毫秒就进 DMA，1.2 s 足够；绝不能用 portMAX_DELAY，
+    // 否则通道被 disable 或 DMA 停摆时媒体任务会永久卡死。
+    constexpr uint32_t kTxWriteTimeoutMs = 1200;
+    const esp_err_t err = i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t),
+                                            &bytes_written, kTxWriteTimeoutMs);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "i2s tx write failed: %s (sent=%u)",
+                 esp_err_to_name(err), static_cast<unsigned>(bytes_written));
+        return 0;
+    }
     RecordTxWrite();
     return bytes_written / sizeof(int32_t);
 }

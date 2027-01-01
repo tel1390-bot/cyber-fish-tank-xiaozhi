@@ -372,8 +372,12 @@ esp_err_t WebServer::StatusHandler(httpd_req_t* req) {
     jb.appendEscaped(wx.location_name);
     jb.appendf("\",\"locLabel\":\"");
     jb.appendEscaped(wx.location_label);
-    jb.appendf("\",\"locValid\":%s,\"locating\":%s,\"weatherValid\":%s,\"temp\":%.1f,\"hum\":%d,"
+    jb.appendf("\",\"source\":\"");
+    jb.appendEscaped(wx.source);
+    jb.appendf("\",\"lat\":%.4f,\"lon\":%.4f,\"locValid\":%s,\"locating\":%s,"
+               "\"weatherValid\":%s,\"temp\":%.1f,\"hum\":%d,"
                "\"tmax\":%.1f,\"tmin\":%.1f,\"code\":%d,\"weather\":\"%s\",\"weatherAge\":%d},",
+               wx.lat, wx.lon,
                wx.location_valid ? "true" : "false", wx.locating ? "true" : "false",
                wx.weather_valid ? "true" : "false", wx.temp, wx.humidity, wx.tmax, wx.tmin, wx.code,
                WeatherService::WeatherLabel(wx.code), weather_age);
@@ -525,6 +529,52 @@ esp_err_t WebServer::MediaHandler(httpd_req_t* req) {
         tc.RequestMode(TankMode::kMedia);
         return SendJson(req, "200 OK", "{\"ok\":true}");
     }
+    if (strcmp(action, "next") == 0 || strcmp(action, "prev") == 0) {
+        const MediaStatus cur = player.Status();
+        MediaKind kind = cur.kind;
+        if (kind == MediaKind::kNone) kind = MediaKind::kRadio;
+        const int count = (kind == MediaKind::kRadio) ? MediaPlayer::RadioCount()
+                                                     : MediaPlayer::MusicCount();
+        if (count <= 0) {
+            return SendJson(req, "404 Not Found", "{\"ok\":false,\"error\":\"empty catalog\"}");
+        }
+        int idx = cur.index < 0 ? 0 : cur.index + (strcmp(action, "next") == 0 ? 1 : -1);
+        if (idx >= count) idx = 0;
+        if (idx < 0) idx = count - 1;
+        const bool ok = (kind == MediaKind::kRadio) ? player.PlayRadio(idx) : player.PlayMusic(idx);
+        if (!ok) {
+            return SendJson(req, "500 Internal Server Error",
+                            "{\"ok\":false,\"error\":\"failed to start playback\"}");
+        }
+        tc.RequestMode(TankMode::kMedia);
+        char buf[48];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"index\":%d}", idx);
+        return SendJson(req, "200 OK", buf);
+    }
+    if (strcmp(action, "toggle") == 0) {
+        if (player.IsActive()) {
+            player.Stop();
+            return SendJson(req, "200 OK", "{\"ok\":true,\"playing\":false}");
+        }
+        const MediaStatus cur = player.Status();
+        const MediaKind kind = (cur.kind == MediaKind::kNone) ? MediaKind::kRadio : cur.kind;
+        const int count = (kind == MediaKind::kRadio) ? MediaPlayer::RadioCount()
+                                                     : MediaPlayer::MusicCount();
+        if (count <= 0) {
+            return SendJson(req, "404 Not Found", "{\"ok\":false,\"error\":\"empty catalog\"}");
+        }
+        int idx = cur.index;
+        if (idx < 0 || idx >= count) idx = 0;
+        const bool ok = (kind == MediaKind::kRadio) ? player.PlayRadio(idx) : player.PlayMusic(idx);
+        if (!ok) {
+            return SendJson(req, "500 Internal Server Error",
+                            "{\"ok\":false,\"error\":\"failed to start playback\"}");
+        }
+        tc.RequestMode(TankMode::kMedia);
+        char buf[48];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"playing\":true,\"index\":%d}", idx);
+        return SendJson(req, "200 OK", buf);
+    }
     return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"unknown action\"}");
 }
 
@@ -572,6 +622,25 @@ esp_err_t WebServer::LocationHandler(httpd_req_t* req) {
         if (!WeatherService::GetInstance().SetCityAndWait(start, 18000)) {
             return SendJson(req, "404 Not Found",
                             "{\"ok\":false,\"error\":\"city not found or network error\"}");
+        }
+    } else if (strcmp(val, "coords") == 0) {
+        char lat_s[24] = {0};
+        char lon_s[24] = {0};
+        char raw_name[160] = {0};
+        if (!GetQueryParam(req, "lat", lat_s, sizeof(lat_s)) ||
+            !GetQueryParam(req, "lon", lon_s, sizeof(lon_s))) {
+            return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"missing lat/lon\"}");
+        }
+        const float lat = static_cast<float>(atof(lat_s));
+        const float lon = static_cast<float>(atof(lon_s));
+        char name[48] = {0};
+        if (GetQueryParam(req, "name", raw_name, sizeof(raw_name))) {
+            DecodeUrlParam(raw_name, name, sizeof(name));
+        }
+        if (!WeatherService::GetInstance().SetCoordsAndWait(lat, lon, name[0] ? name : nullptr,
+                                                            20000)) {
+            return SendJson(req, "400 Bad Request",
+                            "{\"ok\":false,\"error\":\"set coords failed (check value or wifi)\"}");
         }
     } else {
         return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad mode\"}");

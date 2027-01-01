@@ -8,15 +8,20 @@ namespace cyber {
 
 namespace {
 
-// 电台（新闻/资讯/交通）：前 3 个为 HLS（TS/AAC 分片），其余为轻听 64k MP3 直播流
+// 网络收音机（央广 / 国广 / 主要地方台）：所有地址于 2027-01-01 实测可连通
+// 央广 HLS 为 TS 分片；satellitepull 为两级 m3u8；蜻蜓为 64k MP3 直播流
 constexpr MediaEntry kRadio[] = {
-    {"中国之声", "CHINA VOICE", "央广 · 新闻综合", "http://satellitepull.cnr.cn/live/wxzgzs/playlist.m3u8"},
-    {"经济之声", "ECONOMY RADIO", "央广 · 财经", "http://ngcdn002.cnr.cn/live/jjzs/index.m3u8"},
-    {"凤凰资讯", "PHOENIX NEWS", "资讯直播", "http://playtv-live.ifeng.com/live/06OLEEWQKN4_audio.m3u8"},
+    {"中国之声", "CHINA VOICE", "央广 · 新闻综合", "https://ngcdn001.cnr.cn/live/zgzs/index.m3u8"},
+    {"经济之声", "ECONOMY RADIO", "央广 · 财经", "https://ngcdn002.cnr.cn/live/jjzs/index.m3u8"},
+    {"音乐之声", "MUSIC RADIO", "央广 · MusicRadio", "https://satellitepull.cnr.cn/live/wxyyzs/playlist.m3u8"},
+    {"环球资讯", "CRI WORLD NEWS", "国广 · 环球资讯", "https://sk.cri.cn/905.m3u8"},
+    {"北京交通广播", "BJ TRAFFIC 103.9", "北京 · 交通", "http://lhttp.qingting.fm/live/336/64k.mp3"},
+    {"上海交通广播", "SH TRAFFIC 105.7", "上海 · 交通", "http://lhttp.qingting.fm/live/266/64k.mp3"},
+    {"江苏交通广播", "JS TRAFFIC 101.1", "江苏 · 交通", "https://satellitepull.cnr.cn/live/wx32jsjtgb/playlist.m3u8"},
     {"第一财经", "YICAI FINANCE", "财经资讯", "http://lhttp.qingting.fm/live/276/64k.mp3"},
     {"上海新闻广播", "SHANGHAI NEWS", "上海 · 新闻", "http://lhttp.qingting.fm/live/270/64k.mp3"},
     {"广东新闻广播", "GD NEWS RADIO", "广东 · 新闻", "http://lhttp.qingting.fm/live/1254/64k.mp3"},
-    {"羊城交通", "TRAFFIC RADIO", "城市交通资讯", "http://lhttp.qingting.fm/live/1262/64k.mp3"},
+    {"羊城交通", "GD TRAFFIC", "广东 · 交通", "http://lhttp.qingting.fm/live/1262/64k.mp3"},
     {"陕西新闻广播", "SHAANXI NEWS", "陕西 · 新闻", "http://lhttp.qingting.fm/live/1600/64k.mp3"},
 };
 

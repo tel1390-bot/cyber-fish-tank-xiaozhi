@@ -1,0 +1,22 @@
+dependencies:
+  idf: '>=5.0'
+description: Zero-shot Multi-Head streaming INT8 wake-word engine for ESP32 (S3/C3/C6/P4)
+  and portable MCUs
+files:
+  exclude:
+  - .git
+  - .github
+  - .nojekyll
+  - build
+  - dist
+  - demo/**
+  - tests/**
+  - tools/**
+  - training/**
+  - __pycache__
+  include:
+  - idf_component.yml
+license: MIT
+repository: https://github.com/78/xiaozhi-wake
+url: https://github.com/78/xiaozhi-wake
+version: 0.2.3

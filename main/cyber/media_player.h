@@ -29,6 +29,20 @@ struct MediaStatus {
     char subtitle[48] = {0};    // 屏幕副标题（RADIO / MUSIC / URL）
 };
 
+// 实时音频可视化数据：屏幕频谱条和板载 LED 都吃这一份
+constexpr int kVisBands = 16;
+struct MediaVisual {
+    uint8_t bands[kVisBands] = {0};  // 低→高，0..255
+    uint8_t level = 0;               // 总能量
+    uint8_t peak = 0;                // 峰值包络
+    uint8_t centroid = 0;            // 频谱重心（0=低音, 255=高音）→ LED 色相
+};
+// 最近一帧分析结果（无锁快照，无播放时为全 0）
+MediaVisual GetVisual();
+
+// 取 0..kVisBands-1 映射到 n 条柱上的能量（n<=11/14 时按对数分箱取最大值）
+uint8_t VisualBar(const MediaVisual& v, int i, int n);
+
 // 在线音乐/电台播放器：
 //  - 支持直连 HTTP(S) 的 MP3 / AAC(ADTS) / FLAC / M4A / OGG / WAV 流
 //  - 支持 HLS（m3u8，TS/AAC 分片，自动刷新直播列表）
@@ -51,6 +65,8 @@ public:
     void Stop();
     bool IsActive() const;
     MediaStatus Status() const;
+    // 播放看门狗：由调度循环周期调用，卡在连接/缓冲过久时自动判失败
+    void Tick();
 
     static const char* KindName(MediaKind kind);
     static const char* StateName(MediaState state);

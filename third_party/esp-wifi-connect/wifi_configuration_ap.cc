@@ -135,9 +135,9 @@ void WifiConfigurationAp::StartScan()
     scan_config.bssid = nullptr;
     scan_config.channel = 0;
     scan_config.show_hidden = true;
-    scan_config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    scan_config.scan_time.active.min = 80;
-    scan_config.scan_time.active.max = 250;
+    // 被动扫描：不逐信道发射 Probe Request，显著降低 USB 供电下的瞬时峰值电流
+    scan_config.scan_type = WIFI_SCAN_TYPE_PASSIVE;
+    scan_config.scan_time.passive = 140;
 
     const esp_err_t err = esp_wifi_scan_start(&scan_config, false);
     if (err == ESP_OK) {
@@ -218,6 +218,8 @@ void WifiConfigurationAp::StartAccessPoint()
         ESP_LOGW(TAG, "esp_wifi_set_band_mode failed: %s (ignored)", esp_err_to_name(band_err));
     }
 
+    // 配网 AP + 全信道扫描时峰值电流较大，限制最大发射功率到 8 dBm 以降低供电峰值负载
+    esp_wifi_set_max_tx_power(32);
     ESP_LOGI(TAG, "Access Point started with SSID %s", ssid.c_str());
 
     nvs_handle_t nvs;
@@ -226,8 +228,8 @@ void WifiConfigurationAp::StartAccessPoint()
     if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK) {
         int8_t power;
         if (nvs_get_i8(nvs, "max_tx_power", &power) == ESP_OK &&
-            esp_wifi_set_max_tx_power(power) == ESP_OK) {
-            max_tx_power_ = power;
+            esp_wifi_set_max_tx_power(power > 32 ? 32 : power) == ESP_OK) {
+            max_tx_power_ = power > 32 ? 32 : power;
         }
         uint8_t remember = 0;
         nvs_get_u8(nvs, "remember_bssid", &remember);

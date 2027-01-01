@@ -120,6 +120,16 @@ void SingleLed::OnBlinkTimer() {
 }
 
 
+void SingleLed::SetDirectColor(uint8_t r, uint8_t g, uint8_t b) {
+    if (led_strip_ == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    esp_timer_stop(blink_timer_);
+    led_strip_set_pixel(led_strip_, 0, r, g, b);
+    led_strip_refresh(led_strip_);
+}
+
 void SingleLed::OnStateChanged() {
     auto& app = Application::GetInstance();
     auto device_state = app.GetDeviceState();

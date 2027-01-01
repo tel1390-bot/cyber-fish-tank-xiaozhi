@@ -2,6 +2,7 @@ tmp/
 components/
 managed_components/
 build/
+build_from11/
 dist/
 .vscode/
 .devcontainer/
@@ -14,6 +15,7 @@ main/assets/lang_config.h
 main/mmap_generate_emoji.h
 .DS_Store
 .cache
+tools/boot_log_new.txt
 *.pyc
 *.bin
 mmap_generate_*.h

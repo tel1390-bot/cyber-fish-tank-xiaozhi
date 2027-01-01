@@ -133,6 +133,7 @@ private:
     }
 
     void InitializeButtons() {
+        // 只有一个 BOOT 键（GPIO0）：短按/双击/三击/长按控制收音机，四击切换画面
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             auto& tc = cyber::TankController::GetInstance();
@@ -145,28 +146,43 @@ private:
                 return;
             }
             if (tc.IsTankShown()) {
-                // 鱼缸/时间天气显示中：单击切换 鱼缸 <-> 时间天气
-                tc.ToggleMode();
+                // 首页/鱼缸显示中：短按 = 播放 / 暂停收音机
+                tc.RequestRadio(cyber::RadioCmd::kToggle);
             } else {
-                // 小智界面：单击开始/停止对话（与小智原版一致）
+                // 小智界面：单击开始/停止对话
                 app.ToggleChatState();
             }
         });
         boot_button_.OnDoubleClick([this]() {
             auto& tc = cyber::TankController::GetInstance();
             if (tc.IsTankShown()) {
-                // 鱼缸模式下双击投喂
-                tc.RequestFeed();
+                tc.RequestRadio(cyber::RadioCmd::kNext);  // 下一台
             }
         });
+        boot_button_.OnMultipleClick([this]() {
+            auto& tc = cyber::TankController::GetInstance();
+            if (tc.IsTankShown()) {
+                tc.RequestRadio(cyber::RadioCmd::kPrev);  // 上一台
+            }
+        }, 3);
+        boot_button_.OnMultipleClick([this]() {
+            auto& tc = cyber::TankController::GetInstance();
+            if (tc.IsTankShown()) {
+                tc.RequestRadio(cyber::RadioCmd::kCycleView);  // 首页/鱼缸/媒体大屏
+            }
+        }, 4);
         boot_button_.OnLongPress([this]() {
             auto& app = Application::GetInstance();
+            auto& tc = cyber::TankController::GetInstance();
             const auto state = app.GetDeviceState();
             if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
                 return;
             }
-            // 长按：手动开始/停止小智对话（等价于说“小智小智”）
-            app.ToggleChatState();
+            if (tc.IsTankShown()) {
+                tc.RequestRadio(cyber::RadioCmd::kBand);  // 长按 = 电台/音乐台切换
+            } else {
+                app.ToggleChatState();                    // 小智界面长按 = 开始/停止对话
+            }
         });
     }
 
